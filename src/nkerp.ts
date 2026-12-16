@@ -12,7 +12,7 @@
 export const NKERP_BASE = 'https://to.najafkarbala.com/NKERPApi/';
 const ORIGIN = 'https://to.najafkarbala.com';
 const ROLE_PREFERENCE = ['74', '73', '67', '12'];
-const TIMEOUT_MS = 25_000;
+const TIMEOUT_MS = 45_000;
 const CACHE_TTL_MS = 60_000;
 
 type Method = 'GET' | 'POST';

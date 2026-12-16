@@ -57,11 +57,6 @@ svg { width: 18px; height: 18px; flex: none; fill: none; stroke: currentColor; s
 .brand {
   margin: 0; font-size: 1.125rem; font-weight: 600; letter-spacing: -.01em; color: var(--maroon);
 }
-.link-button {
-  background: none; border: 0; padding: 8px 4px; color: var(--muted); font-size: .875rem;
-  text-decoration: underline; text-underline-offset: 3px; text-decoration-color: #cdb9bb;
-}
-.link-button:hover { color: var(--ink); }
 
 /* ---- Date controls ---------------------------------------------------- */
 

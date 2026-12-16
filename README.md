@@ -4,7 +4,7 @@ Who is arriving to stay at Faiz in Karbala on a chosen date, and when they will 
 
 - **Read-only.** The NKERP client has an allowlist: login, the role call, the accommodation dashboard, arrivals, departures and sub-venue transfers. Nothing else can be called.
 - **No AI.** Every number comes straight from NKERP; the arrival windows are the travel-time settings applied to NKERP's times.
-- **Private.** The whole app sits behind a shared password (`APP_PASSWORD`, HttpOnly cookie). NKERP credentials live only in Worker secrets.
+- **No sign-in.** Anyone with the link can open the app. NKERP credentials live only in Worker secrets and never reach the browser.
 
 ## How it decides
 
@@ -25,7 +25,7 @@ Editable in the app under **Travel-time settings** (saved in each browser).
 ## Project
 
 ```
-src/index.ts       Worker: routes, sign-in, /api/arrivals
+src/index.ts       Worker: the page and /api/arrivals
 src/nkerp.ts       NKERP client: allowlist, cookies, 401 re-login, wrong-password stop, 60 s cache
 src/load.ts        Fetches the date window from NKERP
 src/arrivals.ts    Dashboard diff, matching, time rules, grouping (pure, unit-tested)
@@ -48,7 +48,6 @@ Create `.dev.vars` (git-ignored) from `.dev.vars.example`:
 ```
 NKERP_LOGIN_ID=...
 NKERP_PASSWORD=...
-APP_PASSWORD=...
 ```
 
 then `npm run dev` and open http://localhost:8787.
@@ -61,11 +60,8 @@ npx wrangler login                       # once, opens the browser
 npx wrangler deploy
 npx wrangler secret put NKERP_LOGIN_ID   # type the NKERP login ID when asked
 npx wrangler secret put NKERP_PASSWORD   # type the NKERP password when asked
-npx wrangler secret put APP_PASSWORD     # choose the team password for the app
 ```
 
 The app is then at `https://faiz-arrivals.<your-subdomain>.workers.dev`.
-
-To change the team password later, run `npx wrangler secret put APP_PASSWORD` again: everyone is signed out and signs in with the new one.
 
 If NKERP rejects the login (wrong password), the app shows NKERP's message and **does not try again**, so the account is not locked out. Fix it with `npx wrangler secret put NKERP_PASSWORD`.

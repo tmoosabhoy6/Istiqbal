@@ -5,7 +5,7 @@
   "compatibility_date": "2026-11-01",
   "compatibility_flags": ["nodejs_compat"],
   // The page files in public/ are bundled into the Worker by this step, so
-  // nothing is served before the shared-password check.
+  // no separate asset upload is needed.
   "build": { "command": "node scripts/embed-assets.mjs", "watch_dir": "public" },
   "workers_dev": true,
   "preview_urls": false,
@@ -13,5 +13,4 @@
   // Secrets (never put them here):
   //   wrangler secret put NKERP_LOGIN_ID
   //   wrangler secret put NKERP_PASSWORD
-  //   wrangler secret put APP_PASSWORD
 }

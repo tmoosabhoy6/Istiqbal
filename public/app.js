@@ -131,10 +131,6 @@ async function load() {
     const q = new URLSearchParams({ date: state.date });
     if (!isDefaultRules(state.rules)) q.set('rules', rulesParam(state.rules));
     const res = await fetch(`/api/arrivals?${q}`, { headers: { Accept: 'application/json' }, cache: 'no-store' });
-    if (res.status === 401) {
-      window.location.href = '/login';
-      return;
-    }
     const body = await res.json().catch(() => null);
     if (id !== state.request) return;
     if (!res.ok || !body || body.error) {

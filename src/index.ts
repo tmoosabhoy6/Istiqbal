@@ -1,11 +1,7 @@
-// Faiz Arrivals — one Cloudflare Worker: the page, the sign-in, and /api/arrivals.
+// Faiz Arrivals — one Cloudflare Worker: the page and /api/arrivals.
 
 import { parseRules } from './arrivals';
-import {
-  clearCookie, clearFailures, isSignedIn, makeSession, recordFailure, safeEqual, sessionCookie, tooManyAttempts,
-} from './auth';
 import { arrivalsFor } from './load';
-import { signInPage } from './login-page';
 import { NkerpClient, NkerpError, NkerpLoginRejected } from './nkerp';
 import { STATIC } from './static.generated';
 import { addDays, iraqToday, isIsoDate } from './time';
@@ -13,7 +9,6 @@ import { addDays, iraqToday, isIsoDate } from './time';
 export interface Env {
   NKERP_LOGIN_ID: string;
   NKERP_PASSWORD: string;
-  APP_PASSWORD: string;
 }
 
 // One NKERP session per Worker isolate. The getter always reads the current
@@ -55,34 +50,8 @@ function json(body: unknown, status = 200): Response {
   }), { 'Cache-Control': 'no-store' });
 }
 
-function html(body: string, status = 200, extra: Record<string, string> = {}): Response {
-  return withHeaders(new Response(body, { status, headers: { 'Content-Type': 'text/html; charset=utf-8' } }), {
-    'Cache-Control': 'no-store',
-    ...extra,
-  });
-}
-
-function redirect(to: string, extra: Record<string, string> = {}): Response {
-  return withHeaders(new Response(null, { status: 303, headers: { Location: to } }), { 'Cache-Control': 'no-store', ...extra });
-}
-
-async function handleSignIn(req: Request, env: Env): Promise<Response> {
-  const ip = req.headers.get('cf-connecting-ip') ?? 'local';
-  if (tooManyAttempts(ip)) {
-    return html(signInPage('Too many wrong passwords. Wait 15 minutes, then try again.'), 429);
-  }
-  if (!env.APP_PASSWORD) {
-    return html(signInPage('The app password is not set up yet. Run: wrangler secret put APP_PASSWORD'), 503);
-  }
-  const form = await req.formData().catch(() => null);
-  const given = String(form?.get('password') ?? '');
-  if (!safeEqual(given, env.APP_PASSWORD)) {
-    recordFailure(ip);
-    await new Promise((r) => setTimeout(r, 400));
-    return html(signInPage('That password is not right. Check it and try again.'), 401);
-  }
-  clearFailures(ip);
-  return redirect('/', { 'Set-Cookie': sessionCookie(await makeSession(env.APP_PASSWORD)) });
+function redirect(to: string): Response {
+  return withHeaders(new Response(null, { status: 303, headers: { Location: to } }), { 'Cache-Control': 'no-store' });
 }
 
 async function handleArrivals(url: URL): Promise<Response> {
@@ -119,22 +88,9 @@ export default {
   async fetch(req: Request, env: Env): Promise<Response> {
     currentEnv = env;
     const url = new URL(req.url);
-    const signedIn = await isSignedIn(req, env.APP_PASSWORD);
 
-    if (url.pathname === '/login') {
-      if (req.method === 'POST') return handleSignIn(req, env);
-      if (signedIn) return redirect('/');
-      return html(signInPage());
-    }
-    if (url.pathname === '/logout' && req.method === 'POST') {
-      return redirect('/login', { 'Set-Cookie': clearCookie() });
-    }
-
-    if (!signedIn) {
-      if (url.pathname.startsWith('/api/')) return json({ error: 'Sign in first.', kind: 'signed-out' }, 401);
-      if (req.method === 'GET' && (url.pathname === '/' || url.pathname === '/index.html')) return redirect('/login');
-      return withHeaders(new Response('Not found', { status: 404 }));
-    }
+    // Old sign-in links go straight to the app.
+    if (url.pathname === '/login' || url.pathname === '/logout') return redirect('/');
 
     if (url.pathname === '/api/arrivals' && req.method === 'GET') return handleArrivals(url);
     if (url.pathname.startsWith('/api/')) return json({ error: 'Not found', kind: 'bad-request' }, 404);
