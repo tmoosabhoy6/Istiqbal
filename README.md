@@ -30,7 +30,7 @@ src/nkerp.ts       NKERP client: allowlist, cookies, 401 re-login, wrong-passwor
 src/load.ts        Fetches the date window from NKERP
 src/arrivals.ts    Dashboard diff, matching, time rules, grouping (pure, unit-tested)
 src/names.ts       Short group names (FH KUWAIT, Rainbow, …)
-public/            The page (HTML, CSS, JS, PNG export)
+public/            The page (HTML, CSS, JS, PNG export), bundled into the Worker at build
 test/              Unit tests; fixtures are real NKERP reads for 14–19 Dec 2026
 ```
 

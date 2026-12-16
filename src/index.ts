@@ -7,10 +7,10 @@ import {
 import { arrivalsFor } from './load';
 import { signInPage } from './login-page';
 import { NkerpClient, NkerpError, NkerpLoginRejected } from './nkerp';
+import { STATIC } from './static.generated';
 import { addDays, iraqToday, isIsoDate } from './time';
 
 export interface Env {
-  ASSETS: Fetcher;
   NKERP_LOGIN_ID: string;
   NKERP_PASSWORD: string;
   APP_PASSWORD: string;
@@ -140,7 +140,12 @@ export default {
     if (url.pathname.startsWith('/api/')) return json({ error: 'Not found', kind: 'bad-request' }, 404);
     if (req.method !== 'GET' && req.method !== 'HEAD') return withHeaders(new Response('Method not allowed', { status: 405 }));
 
-    const asset = await env.ASSETS.fetch(req);
-    return withHeaders(asset, { 'Cache-Control': 'private, no-cache' });
+    const file = STATIC[url.pathname];
+    if (!file) return withHeaders(new Response('Not found', { status: 404 }));
+    const headers = { 'Content-Type': file.type, ETag: file.etag };
+    if (req.headers.get('if-none-match') === file.etag) {
+      return withHeaders(new Response(null, { status: 304, headers }), { 'Cache-Control': 'private, no-cache' });
+    }
+    return withHeaders(new Response(req.method === 'HEAD' ? null : file.body, { headers }), { 'Cache-Control': 'private, no-cache' });
   },
 } satisfies ExportedHandler<Env>;

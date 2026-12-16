@@ -179,7 +179,7 @@ function renderControls() {
   $('refresh').disabled = state.loading;
   const f = $('fetched');
   f.classList.toggle('is-error', !!state.error);
-  if (state.loading) f.textContent = 'Loading from NKERP…';
+  if (state.loading) f.textContent = state.data ? 'Refreshing from NKERP…' : 'Loading from NKERP… the accommodation dashboard can take 10–20 seconds';
   else if (state.error) f.textContent = 'Could not load from NKERP';
   else if (state.data) f.textContent = fetchedLabel(state.data.fetchedAt);
 }

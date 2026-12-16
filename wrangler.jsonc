@@ -4,13 +4,11 @@
   "main": "src/index.ts",
   "compatibility_date": "2026-11-01",
   "compatibility_flags": ["nodejs_compat"],
-  // The page, script and styles. The Worker runs first on every request so
+  // The page files in public/ are bundled into the Worker by this step, so
   // nothing is served before the shared-password check.
-  "assets": {
-    "directory": "./public",
-    "binding": "ASSETS",
-    "run_worker_first": true
-  },
+  "build": { "command": "node scripts/embed-assets.mjs", "watch_dir": "public" },
+  "workers_dev": true,
+  "preview_urls": false,
   "observability": { "enabled": true }
   // Secrets (never put them here):
   //   wrangler secret put NKERP_LOGIN_ID
