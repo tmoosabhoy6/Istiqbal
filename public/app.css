@@ -219,6 +219,10 @@ svg { width: 18px; height: 18px; flex: none; fill: none; stroke: currentColor; s
 
 .not-shown { margin: 12px 8px 0; font-size: .875rem; color: var(--muted); }
 
+.direct { margin-top: 20px; }
+.direct li { display: flex; justify-content: space-between; gap: 12px; padding: 12px 18px; }
+.direct .split { text-align: right; white-space: nowrap; color: var(--maroon); }
+
 /* Cross-check: people in NKERP's transport lists that the list does not hold */
 .check {
   margin: 12px 0 0; padding: 14px 16px; border-radius: 14px; border: 1px solid #f0d6a8;

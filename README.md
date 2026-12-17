@@ -10,7 +10,11 @@ Who is arriving to stay at Faiz on a chosen date, and when they will reach Faiz 
 
 The same steps run for each house, on that city's part of NKERP.
 
-1. **Who arrives at Faiz on day D** — a tour is in the city's `CapacityTours` in NKERP's accommodation dashboard on D with `PaxRequiredCount > 0`, and was not there on D−1. Faiz people = `PaxRequiredCount` on D. Hotel-only tours never appear.
+The **Karbala first** and **Najaf first** lists use the selected NKERP entry date and the arrival row's `SubVenue`. They include hotel guests and Safwan arrivals. Times are airport or border times. A tour landing at Najaf airport can go straight to Karbala. Transfers between cities are excluded from these lists.
+
+The Faiz card, totals and image export use the accommodation rules below.
+
+1. **Who arrives at Faiz on day D** — a tour is in the city's `CapacityTours` in NKERP's accommodation dashboard on D with `PaxRequiredCount > 0`, and was not there on D−1. Faiz people = `PaxRequiredCount` on D.
 2. **How they come** — matched by `TourId` to an arrival row whose first city is this one, dated D or D−1, or a transfer into this city from the other one dated D. Safwan (`Saffan`) arrivals are left out and noted under the card. No row → listed as "Not in NKERP transport".
 3. **When they reach Faiz** — NKERP time + out-of-airport time + drive time, each end rounded to 15 minutes. Tours that join the dashboard on D−1, D and D+1 are all checked, and each is shown on the day its Faiz arrival falls on (so a late D−1 landing appears on D).
 4. **Grouping** — same short group name + same flight (or same transfer time) = one row. Different NKERP times on one flight use the latest, with a "times differ" note.

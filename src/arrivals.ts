@@ -404,6 +404,8 @@ export interface ArrivalsResult {
   city: City;
   groups: ArrivalGroup[];
   total: number;
+  /** First city on the NKERP entry date, regardless of accommodation. */
+  direct: { tourNo: string; group: string; people: number; faiz: number; how: string }[];
   safwan: { people: number; tours: SafwanTour[] };
   /** Cross-check: in NKERP's arrivals or transfers for the date, with Faiz people, but not placed above. */
   unlisted: { people: number; tours: UnlistedTour[] };
@@ -540,12 +542,15 @@ export function computeArrivals(input: ArrivalsInput): ArrivalsResult {
   // or the one beside it, or as a Safwan arrival). Whoever is not is reported,
   // never dropped.
   const unlisted: UnlistedTour[] = [];
+  const direct: ArrivalsResult['direct'] = [];
   for (const r of arrivals[date] ?? []) {
-    if (!isIn(city, r.SubVenue) || !(r.PaxRequiredAcc > 0) || used.has(r)) continue;
-    unlisted.push({
+    if (!isIn(city, r.SubVenue)) continue;
+    const tour = {
       tourNo: tourNumber(r.TourReferenceNo), group: shortName(r.OfficeName), faiz: r.PaxRequiredAcc,
       how: arrivalHow(r, date),
-    });
+    };
+    direct.push({ ...tour, people: r.NoOfPax });
+    if (r.PaxRequiredAcc > 0 && !used.has(r)) unlisted.push(tour);
   }
   for (const r of transfers[date] ?? []) {
     if (!isIn(city, r.SubVenueTo) || isIn(city, r.SubVenueFrom) || !(r.PaxRequiredAcc > 0) || used.has(r)) continue;
@@ -561,6 +566,7 @@ export function computeArrivals(input: ArrivalsInput): ArrivalsResult {
     city,
     groups: groups.map(({ sortStart: _s, ...g }) => g),
     total,
+    direct,
     safwan: { people: safwan.reduce((s, t) => s + t.faiz, 0), tours: safwan },
     unlisted: { people: unlisted.reduce((s, t) => s + t.faiz, 0), tours: unlisted },
   };

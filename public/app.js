@@ -361,10 +361,27 @@ function renderSheet() {
   const ns = $('not-shown');
   if (d && d.safwan.people > 0) {
     const tours = d.safwan.tours.map((t) => `${t.group} ${t.tourNo}`).join(', ');
-    ns.textContent = `Not shown: ${d.safwan.people} Faiz ${d.safwan.people === 1 ? 'person' : 'people'} arriving by Safwan border (${tours})`;
+    ns.textContent = `Outside the Faiz total · ${d.safwan.people} Faiz ${d.safwan.people === 1 ? 'person' : 'people'} arriving by Safwan border (${tours})`;
     ns.hidden = false;
   } else {
     ns.hidden = true;
+  }
+
+  const direct = $('direct');
+  direct.hidden = !d?.direct?.length;
+  direct.replaceChildren();
+  if (!direct.hidden) {
+    direct.append(
+      h('header', { class: 'sheet-head' },
+        h('h2', {}, `${city.label} first`),
+        h('p', {}, 'NKERP airport and border arrivals · Includes hotel guests')),
+      h('ul', { class: 'rows' }, d.direct.map(t => h('li', {},
+        h('div', { class: 'group' },
+          h('strong', { class: 'group-name' }, `${t.group} · ${t.tourNo}`),
+          h('span', { class: 'how' }, t.how)),
+        h('div', { class: 'split' },
+          h('strong', {}, `${t.people} ${t.people === 1 ? 'person' : 'people'}`),
+          h('span', { class: 'how' }, `${t.faiz} Faiz`))))));
   }
 
   $('download').disabled = !d;

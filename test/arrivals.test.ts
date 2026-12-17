@@ -132,6 +132,16 @@ describe('matching', () => {
 describe('17 Dec 2026, Faiz Karbala (real NKERP data)', () => {
   const r = run('2026-12-17');
 
+  it('shows Oxford as Karbala first despite landing at Najaf airport with no Faiz guests', () => {
+    expect(r.direct.find(t => t.tourNo === '2489')).toEqual({
+      tourNo: '2489', group: 'Oxford', people: 6, faiz: 0, how: 'Najaf airport · G9 373 · 1:45 PM',
+    });
+    expect(allTours(r)).not.toContain('2489');
+    expect(run('2026-12-17', 'najaf').direct.some(t => t.tourNo === '2489')).toBe(false);
+    expect(r.direct.map(t => t.tourNo)).toContain('4552'); // Safwan, hotel only
+    expect(r.direct.map(t => t.tourNo)).not.toContain('4257'); // transfer from Najaf
+  });
+
   it('gives the expected list, in arrival order', () => {
     expect(summary(r)).toEqual([
       [10, 'FH KUWAIT', 'From Najaf · leaves 8:00 AM', '~9:30–10:00 AM'],
