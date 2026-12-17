@@ -10,7 +10,7 @@ Who is arriving to stay at Faiz on a chosen date, and when they will reach Faiz 
 
 Opening the app reads NKERP once for **four days** — the chosen date and the three after it — so stepping between those days is instant. A date outside them loads its own run of four (stepping back from the earliest loaded day loads the four days ending there). **Refresh** reads the shown day's run again. A day shown again more than 15 minutes after it was read is refreshed quietly, with the list staying on screen.
 
-Only one read of NKERP runs at a time: NKERP answers one request at a time, and the accommodation dashboard takes about as long for seven days as for four.
+NKERP answers one request at a time for a login, and requests that queue behind each other cost it extra. So the page runs one load at a time, and the Worker sends NKERP its reads one after another: the quick arrival and transfer lists first, then the accommodation dashboard for the whole run in a single read.
 
 ## How it decides
 

@@ -151,15 +151,16 @@ export function joinTransfers(lists: { city: City; rows: RawTransferRow[] }[]): 
 /** Transfers between Najaf and Karbala dated `date`, read from both cities' lists. */
 export function loadTransfers(client: NkerpClient, date: string) {
   return client.cached(`tr:${date}`, async () => {
-    const lists = await Promise.all(CITIES.map(async (city) => {
+    const lists: { city: City; rows: RawTransferRow[] }[] = [];
+    for (const city of CITIES) {
       const r = await client.read<{ subVenueTransferRequest?: RawTransferRow[] | null }>(
         'POST', 'api/vehicle/getSubVenueTransfers', listBody(date, CITY[city].subVenueId, 'DepartureTime', false),
       );
       if (!Array.isArray(r.subVenueTransferRequest)) {
         throw new NkerpError(`NKERP's transfer list for ${date} came back incomplete. Try Refresh in a minute.`);
       }
-      return { city, rows: r.subVenueTransferRequest };
-    }));
+      lists.push({ city, rows: r.subVenueTransferRequest });
+    }
     return joinTransfers(lists);
   });
 }
@@ -203,11 +204,15 @@ export async function arrivalsForRange(
   const dashFrom = addDays(dashDays[0], -1);
   const arrivalDays = [dashFrom, ...dashDays];
 
-  const [dash, arrs, trs] = await Promise.all([
-    loadDashboard(client, dashFrom, dashDays[dashDays.length - 1]),
-    Promise.all(arrivalDays.map((d) => loadArrivals(client, d))),
-    Promise.all(dashDays.map((d) => loadTransfers(client, d))),
-  ]);
+  // NKERP answers one request at a time for a login, and a request that has
+  // to wait behind another costs it more than its own time (seen live: 20
+  // reads sent together took 26 s to over 45 s). So the reads go one after
+  // another: the quick lists first, then the dashboard.
+  const arrs: Awaited<ReturnType<typeof loadArrivals>>[] = [];
+  for (const d of arrivalDays) arrs.push(await loadArrivals(client, d));
+  const trs: Awaited<ReturnType<typeof loadTransfers>>[] = [];
+  for (const d of dashDays) trs.push(await loadTransfers(client, d));
+  const dash = await loadDashboard(client, dashFrom, dashDays[dashDays.length - 1]);
 
   const arrivals: Record<string, ArrivalRow[]> = {};
   arrivalDays.forEach((d, i) => (arrivals[d] = arrs[i].data));

@@ -17,7 +17,8 @@ type Break =
 /** A fake NKERP that answers from the fixture the way the real one does, and counts calls. */
 function fakeNkerp(broken?: Break) {
   const counts: Record<string, number> = {};
-  const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+  const busy = { now: 0, most: 0 };
+  const answer = async (input: RequestInfo | URL, init?: RequestInit) => {
     const path = String(input).replace('https://to.najafkarbala.com/NKERPApi/', '');
     counts[path] = (counts[path] ?? 0) + 1;
     const body = init?.body ? JSON.parse(String(init.body)) : {};
@@ -59,8 +60,18 @@ function fakeNkerp(broken?: Break) {
       return reply({ ReturnStatus: true, subVenueTransferRequest: (fixture.transfers[city] as Record<string, unknown[]>)[date] ?? [] });
     }
     return reply({}, 404);
+  };
+  // Each answer takes a moment, so reads sent together would overlap.
+  const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    busy.most = Math.max(busy.most, ++busy.now);
+    await new Promise((r) => setTimeout(r, 1));
+    try {
+      return await answer(input, init);
+    } finally {
+      busy.now -= 1;
+    }
   }) as typeof fetch;
-  return { counts, fetchImpl };
+  return { counts, busy, fetchImpl };
 }
 
 const creds = () => ({ loginId: 'id', password: 'pw' });
@@ -131,6 +142,20 @@ describe('arrivalsForRange', () => {
     expect(counts['api/vehicle/getArrivals']).toBe(7); // 13 … 19
     expect(counts['api/vehicle/getSubVenueTransfers']).toBe(12); // 14 … 19, each city's list
     expect(counts['api/accounts/Login']).toBe(1);
+  });
+
+  it('asks NKERP for one thing at a time, the dashboard last', async () => {
+    const { counts, busy, fetchImpl } = fakeNkerp();
+    let listsBeforeDashboard = -1;
+    const watching = ((input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith('getAccommodationStatusDashBoard')) {
+        listsBeforeDashboard = (counts['api/vehicle/getArrivals'] ?? 0) + (counts['api/vehicle/getSubVenueTransfers'] ?? 0);
+      }
+      return fetchImpl(input, init);
+    }) as typeof fetch;
+    await arrivalsForRange(new NkerpClient(creds, watching), '2026-12-15', 4, DEFAULT_RULES);
+    expect(busy.most).toBe(1);
+    expect(listsBeforeDashboard).toBe(19);
   });
 
   it('answers the next request from what the first one read, without sharing a client', async () => {
