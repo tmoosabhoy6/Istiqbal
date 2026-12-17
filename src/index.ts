@@ -1,4 +1,4 @@
-// Faiz Arrivals — one Cloudflare Worker: the page and /api/arrivals.
+// Faiz Arrivals — one Cloudflare Worker: the page and /api/arrivals (Faiz Najaf and Faiz Karbala).
 
 import { parseRules } from './arrivals';
 import { arrivalsFor } from './load';
@@ -62,10 +62,16 @@ async function handleArrivals(url: URL): Promise<Response> {
   if (date < addDays(today, -400) || date > addDays(today, 400)) {
     return json({ error: 'Pick a date within a year of today.', kind: 'bad-request' }, 400);
   }
-  const rules = parseRules(url.searchParams.get('rules'));
+  // `rules` is Karbala's travel times (its name from before Najaf was added).
+  const rules = {
+    karbala: parseRules(url.searchParams.get('rules'), 'karbala'),
+    najaf: parseRules(url.searchParams.get('najafRules'), 'najaf'),
+  };
   try {
     const result = await arrivalsFor(nkerp, date, rules);
-    return json({ ...result, today, rules });
+    // Karbala's list is also spread at the top level, so a page that was
+    // opened before Najaf was added keeps working until it is reloaded.
+    return json({ ...result.cities.karbala, ...result, today, rules });
   } catch (err) {
     if (err instanceof NkerpLoginRejected) {
       console.error('NKERP login rejected');

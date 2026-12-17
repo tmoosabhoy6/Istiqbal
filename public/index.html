@@ -44,9 +44,20 @@
     </div>
   </section>
 
+  <div class="cities" role="group" aria-label="Which Faiz">
+    <button class="city" type="button" data-city="karbala" aria-pressed="true">
+      <span class="city-name">Faiz Karbala</span>
+      <span class="city-count" id="count-karbala">–</span>
+    </button>
+    <button class="city" type="button" data-city="najaf" aria-pressed="false">
+      <span class="city-name">Faiz Najaf</span>
+      <span class="city-count" id="count-najaf">–</span>
+    </button>
+  </div>
+
   <main class="sheet" id="sheet" aria-busy="true">
     <header class="sheet-head">
-      <h2>Arrivals at Faiz</h2>
+      <h2 id="sheet-title">Arrivals at Faiz Karbala</h2>
       <p id="day-label">&nbsp;</p>
     </header>
     <div class="cols" aria-hidden="true">
@@ -59,6 +70,7 @@
     </footer>
   </main>
 
+  <div class="check" id="check" role="status" hidden></div>
   <p class="not-shown" id="not-shown" hidden></p>
 
   <div class="actions">
@@ -74,10 +86,10 @@
 
   <details class="settings" id="settings">
     <summary>
-      <span>Travel-time settings</span>
+      <span id="settings-title">Travel-time settings</span>
       <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M5.5 7.5 10 12l4.5-4.5"/></svg>
     </summary>
-    <p class="hint">How long each way of coming takes to reach Faiz after the NKERP time. Saved on this device only.</p>
+    <p class="hint" id="settings-hint">How long each way of coming takes to reach Faiz after the NKERP time. Saved on this device only.</p>
     <form id="settings-form">
       <div class="rule-table" role="table" aria-label="Travel times in minutes">
         <div class="rule-head" role="row">

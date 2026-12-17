@@ -1,10 +1,36 @@
-// Pure arrivals logic: dashboard diff, transport matching, Faiz arrival times
-// and grouping. No I/O here, so it is fully unit-tested against real NKERP days.
+// Pure arrivals logic: dashboard diff, transport matching, Faiz arrival times,
+// grouping and the cross-check against NKERP's transport lists. No I/O here,
+// so it is fully unit-tested against real NKERP days.
 
 import { shortName } from './names';
 import {
   addDays, addMinutes, localDate, localIso, parseLocal, range12, roundTo15, time12, weekdayShort,
 } from './time';
+
+// ---- The two Faiz houses ---------------------------------------------------
+
+export type City = 'karbala' | 'najaf';
+
+export const CITIES: City[] = ['karbala', 'najaf'];
+
+export const CITY: Record<City, { label: string; nkerp: string; subVenueId: number }> = {
+  karbala: { label: 'Karbala', nkerp: 'KARBALA', subVenueId: 4 },
+  najaf: { label: 'Najaf', nkerp: 'NAJAF', subVenueId: 3 },
+};
+
+export function isCity(s: string | null | undefined): s is City {
+  return s === 'karbala' || s === 'najaf';
+}
+
+function isIn(city: City, subVenue: string | null | undefined): boolean {
+  return (subVenue ?? '').trim().toUpperCase() === CITY[city].nkerp;
+}
+
+/** "NAJAF" → "Najaf". */
+function placeName(subVenue: string | null | undefined): string {
+  const s = (subVenue ?? '').trim().toLowerCase();
+  return s ? s.charAt(0).toUpperCase() + s.slice(1) : 'Other city';
+}
 
 // ---- NKERP row shapes (only the fields we read) ----------------------------
 
@@ -24,6 +50,7 @@ export interface ArrivalRow {
   NoOfPax: number;
   PaxRequiredAcc: number;
   PaxNotRequiredAcc: number;
+  /** The city the tour goes to first. */
   SubVenue: string;
   ArrivalPort: string;
   FlightCode: string;
@@ -31,6 +58,10 @@ export interface ArrivalRow {
   Transport: boolean;
 }
 
+/**
+ * One move between the two cities. NKERP gives a different time depending on
+ * which city's list is read, so the loader reads both and keeps both.
+ */
 export interface TransferRow {
   TourId: number;
   TourReferenceNo: string;
@@ -41,51 +72,59 @@ export interface TransferRow {
   PaxNotRequiredAcc: number;
   SubVenueFrom: string;
   SubVenueTo: string;
-  ArrivalDepartureTime: string;
   Transport: boolean;
+  /** When they leave SubVenueFrom (from that city's transfer list). */
+  LeaveTime: string | null;
+  /** NKERP's own time for them at SubVenueTo (from that city's transfer list). */
+  ReachTime: string | null;
 }
 
 // ---- Travel-time rules ------------------------------------------------------
 
-export type Mode = 'baghdad' | 'najaf' | 'basra' | 'najafsub';
+export type Mode = 'baghdad' | 'najaf' | 'basra' | 'transfer';
 
 export interface Rule {
   /** Minutes to get out of the airport (customs, bags). */
   exit: number;
-  /** Drive to Karbala, shortest and longest, in minutes. */
+  /** Drive to Faiz, shortest and longest, in minutes. */
   driveMin: number;
   driveMax: number;
 }
 
 export type Rules = Record<Mode, Rule>;
 
-export const DEFAULT_RULES: Rules = {
-  baghdad: { exit: 60, driveMin: 120, driveMax: 150 },
-  najaf: { exit: 45, driveMin: 90, driveMax: 120 },
-  basra: { exit: 60, driveMin: 330, driveMax: 360 },
-  najafsub: { exit: 0, driveMin: 90, driveMax: 120 },
+export const DEFAULT_RULES: Record<City, Rules> = {
+  karbala: {
+    baghdad: { exit: 60, driveMin: 120, driveMax: 150 },
+    najaf: { exit: 45, driveMin: 90, driveMax: 120 },
+    basra: { exit: 60, driveMin: 330, driveMax: 360 },
+    transfer: { exit: 0, driveMin: 90, driveMax: 120 },
+  },
+  najaf: {
+    baghdad: { exit: 60, driveMin: 150, driveMax: 180 },
+    najaf: { exit: 45, driveMin: 15, driveMax: 30 },
+    basra: { exit: 60, driveMin: 270, driveMax: 300 },
+    transfer: { exit: 0, driveMin: 90, driveMax: 120 },
+  },
 };
 
-export const MODES: Mode[] = ['baghdad', 'najaf', 'basra', 'najafsub'];
+export const MODES: Mode[] = ['baghdad', 'najaf', 'basra', 'transfer'];
 
-const MODE_LABEL: Record<Mode, string> = {
-  baghdad: 'Baghdad airport',
-  najaf: 'Najaf airport',
-  basra: 'Basra airport',
-  najafsub: 'From Najaf',
-};
+/** Older links and saved settings call the city-to-city drive "najafsub". */
+const MODE_ALIAS: Record<string, Mode> = { najafsub: 'transfer', karbalasub: 'transfer' };
 
 /** Parse "baghdad:60:120:150;najaf:45:90:120;..." — anything missing or invalid keeps its default. */
-export function parseRules(param: string | null | undefined): Rules {
-  const rules: Rules = structuredClone(DEFAULT_RULES);
+export function parseRules(param: string | null | undefined, city: City = 'karbala'): Rules {
+  const rules: Rules = structuredClone(DEFAULT_RULES[city]);
   if (!param) return rules;
   for (const part of param.split(';')) {
-    const [mode, ...nums] = part.split(':');
-    if (!MODES.includes(mode as Mode) || nums.length !== 3) continue;
+    const [name, ...nums] = part.split(':');
+    const mode = MODE_ALIAS[name] ?? (name as Mode);
+    if (!MODES.includes(mode) || nums.length !== 3) continue;
     const [exit, driveMin, driveMax] = nums.map((n) => Number(n));
     const ok = [exit, driveMin, driveMax].every((n) => Number.isInteger(n) && n >= 0 && n <= 1440);
     if (!ok || driveMax < driveMin) continue;
-    rules[mode as Mode] = { exit, driveMin, driveMax };
+    rules[mode] = { exit, driveMin, driveMax };
   }
   return rules;
 }
@@ -122,12 +161,12 @@ function cleanName(s: string | null | undefined): string {
 
 // ---- Step 1: dashboard diff -------------------------------------------------
 
-/** Karbala dashboard, keyed by date "YYYY-MM-DD". */
+/** One city's accommodation dashboard, keyed by date "YYYY-MM-DD". */
 export type Dashboard = Record<string, CapacityTour[]>;
 
 /**
- * Tours that arrive at Faiz Karbala on `date`: in Karbala's CapacityTours on
- * `date` with Faiz people, and not there (with Faiz people) the day before.
+ * Tours that arrive at Faiz on `date`: in the city's CapacityTours on `date`
+ * with Faiz people, and not there (with Faiz people) the day before.
  */
 export function newFaizTours(dash: Dashboard, date: string): CapacityTour[] {
   const today = dash[date];
@@ -145,23 +184,20 @@ export type Match =
   | { kind: 'none' };
 
 /**
- * Find how a tour arriving at Faiz on `date` reaches Karbala: a Karbala arrival
- * row dated `date` or the day before, or a Najaf → Karbala transfer on `date`.
+ * Find how a tour arriving at Faiz in `city` on `date` gets there: an arrival
+ * row for that city dated `date` or the day before, or a transfer into that
+ * city from the other one on `date`.
  */
 export function matchTransport(
   tourId: number,
   date: string,
+  city: City,
   arrivals: Record<string, ArrivalRow[]>,
   transfers: Record<string, TransferRow[]>,
 ): Match {
-  const arr = (d: string) =>
-    (arrivals[d] ?? []).find((r) => r.TourId === tourId && (r.SubVenue ?? '').toUpperCase() === 'KARBALA');
+  const arr = (d: string) => (arrivals[d] ?? []).find((r) => r.TourId === tourId && isIn(city, r.SubVenue));
   const tr = (d: string) =>
-    (transfers[d] ?? []).find(
-      (r) => r.TourId === tourId
-        && (r.SubVenueFrom ?? '').toUpperCase() === 'NAJAF'
-        && (r.SubVenueTo ?? '').toUpperCase() === 'KARBALA',
-    );
+    (transfers[d] ?? []).find((r) => r.TourId === tourId && isIn(city, r.SubVenueTo) && !isIn(city, r.SubVenueFrom));
 
   const a0 = arr(date);
   if (a0) return { kind: 'arrival', date, row: a0 };
@@ -182,14 +218,20 @@ export interface TourDetail {
   leader: string;
   faiz: number;
   hotel: number;
-  /** How NKERP has them coming. */
+  /** A flight or road arrival into Iraq, a move from the other city, or no transport row at all. */
+  kind: 'arrival' | 'transfer' | 'none';
+  /** How NKERP has them coming: "Baghdad airport", "Najaf → Karbala". */
   via: string;
   port: string | null;
   flight: string | null;
-  /** NKERP's own time, Iraq local, "YYYY-MM-DDTHH:mm". */
+  /** NKERP's own time, Iraq local, "YYYY-MM-DDTHH:mm": landing time, or when they leave the other city. */
   nkerpTime: string | null;
   nkerpTimeText: string | null;
+  /** Transfers only: NKERP's own time for them in this city, e.g. "11:00 AM". */
+  reachTimeText: string | null;
   transport: boolean | null;
+  /** Set when NKERP's transport list has a different Faiz count from the dashboard. */
+  transportFaiz: number | null;
 }
 
 interface TourArrival {
@@ -200,11 +242,14 @@ interface TourArrival {
   mode: Mode | null;
   warning: string | null;
   nkerpMs: number | null;
+  /** True when nkerpMs is NKERP's time in this city already, so no drive is added. */
+  exact: boolean;
   flight: string | null;
   portLabel: string | null;
+  fromLabel: string | null;
   start: number | null;
   end: number | null;
-  /** The Karbala arrival date in the dashboard. */
+  /** The Faiz arrival date in the dashboard. */
   dashDate: string;
 }
 
@@ -231,6 +276,7 @@ export interface SafwanTour {
 function tourArrival(
   tour: CapacityTour,
   dashDate: string,
+  city: City,
   match: Match,
   rules: Rules,
 ): TourArrival | { safwan: SafwanTour } {
@@ -242,36 +288,50 @@ function tourArrival(
     faiz: tour.PaxRequiredCount,
     hotel: tour.PaxNotRequiredCount ?? 0,
   };
+  const differs = (n: number | null | undefined) => (typeof n === 'number' && n !== base.faiz ? n : null);
 
   if (match.kind === 'none') {
     return {
-      group, dashDate, mode: null, nkerpMs: null, flight: null, portLabel: null, start: null, end: null,
+      group, dashDate, mode: null, nkerpMs: null, exact: false, flight: null, portLabel: null, fromLabel: null,
+      start: null, end: null,
       wayKey: 'none',
       warning: 'Not in NKERP transport',
       detail: {
-        ...base, leader: '', via: 'No Karbala arrival or Najaf transfer in NKERP',
-        port: null, flight: null, nkerpTime: null, nkerpTimeText: null, transport: null,
+        ...base, kind: 'none', leader: '', via: `No ${CITY[city].label} arrival or transfer in NKERP`,
+        port: null, flight: null, nkerpTime: null, nkerpTimeText: null, reachTimeText: null,
+        transport: null, transportFaiz: null,
       },
     };
   }
 
   if (match.kind === 'transfer') {
     const r = match.row;
-    const ms = parseLocal(r.ArrivalDepartureTime);
-    const w = ms === null ? null : faizWindow('najafsub', ms, rules);
+    const from = placeName(r.SubVenueFrom);
+    const leave = parseLocal(r.LeaveTime);
+    const reach = parseLocal(r.ReachTime);
+    // The drive is added to the time they leave the other city. If NKERP has
+    // only its own time for this city, that is shown as it is.
+    const ms = leave ?? reach;
+    const exact = leave === null && reach !== null;
+    const w = leave !== null
+      ? faizWindow('transfer', leave, rules)
+      : reach !== null ? { start: roundTo15(reach), end: roundTo15(reach) } : null;
     return {
-      group, dashDate, mode: 'najafsub', nkerpMs: ms, flight: null, portLabel: null,
+      group, dashDate, mode: 'transfer', nkerpMs: ms, exact, flight: null, portLabel: null, fromLabel: from,
       start: w?.start ?? null, end: w?.end ?? null,
-      wayKey: `najafsub|${ms === null ? '?' : localIso(ms)}`,
+      wayKey: `transfer|${from}|${exact ? 'reach' : 'leave'}|${ms === null ? '?' : localIso(ms)}`,
       warning: ms === null ? 'No transfer time in NKERP' : null,
       detail: {
         ...base,
+        kind: 'transfer',
         leader: cleanName(r.GroupLeaderName),
-        via: 'Najaf → Karbala transfer',
-        port: 'Najaf', flight: null,
-        nkerpTime: ms === null ? null : localIso(ms),
-        nkerpTimeText: ms === null ? null : time12(ms),
+        via: `${from} → ${CITY[city].label}`,
+        port: from, flight: null,
+        nkerpTime: leave === null ? null : localIso(leave),
+        nkerpTimeText: leave === null ? null : time12(leave),
+        reachTimeText: reach === null ? null : time12(reach),
         transport: !!r.Transport,
+        transportFaiz: differs(r.PaxRequiredAcc),
       },
     };
   }
@@ -292,19 +352,22 @@ function tourArrival(
     ? `${port}|${portLabel}|${flight}|${ms === null ? '?' : localDate(ms)}`
     : `${port}|${portLabel}|road|${ms === null ? '?' : localIso(ms)}`;
   return {
-    group, dashDate, mode: known ? port : null, nkerpMs: ms, flight, portLabel,
+    group, dashDate, mode: known ? port : null, nkerpMs: ms, exact: false, flight, portLabel, fromLabel: null,
     start: w?.start ?? null, end: w?.end ?? null,
     wayKey,
     warning: !known ? `Port not recognised: ${portLabel}` : ms === null ? 'No arrival time in NKERP' : null,
     detail: {
       ...base,
+      kind: 'arrival',
       leader: cleanName(r.GroupLeaderName),
       via: portLabel,
       port: portLabel,
       flight: flight ?? (cleanName(r.FlightCode) || null),
       nkerpTime: ms === null ? null : localIso(ms),
       nkerpTimeText: ms === null ? null : time12(ms),
+      reachTimeText: null,
       transport: !!r.Transport,
+      transportFaiz: differs(r.PaxRequiredAcc),
     },
   };
 }
@@ -315,7 +378,7 @@ export interface ArrivalGroup {
   key: string;
   group: string;
   people: number;
-  /** "From Najaf · 11:00 AM", "Baghdad airport · MS 637 · 3:05 PM". */
+  /** "From Najaf · leaves 8:00 AM", "Baghdad airport · MS 637 · 3:05 PM". */
   how: string;
   /** "~12:30–1:00 PM", or the warning text when there is no time. */
   arrive: string;
@@ -327,17 +390,33 @@ export interface ArrivalGroup {
   tours: TourDetail[];
 }
 
+/** A tour NKERP's transport lists bring to Faiz on the date, that the list above does not hold. */
+export interface UnlistedTour {
+  tourNo: string;
+  group: string;
+  faiz: number;
+  /** "Najaf airport · FZ 221 · 3:05 PM", "From Karbala · leaves 8:00 AM". */
+  how: string;
+}
+
 export interface ArrivalsResult {
   date: string;
+  city: City;
   groups: ArrivalGroup[];
   total: number;
   safwan: { people: number; tours: SafwanTour[] };
+  /** Cross-check: in NKERP's arrivals or transfers for the date, with Faiz people, but not placed above. */
+  unlisted: { people: number; tours: UnlistedTour[] };
 }
 
 export interface ArrivalsInput {
   date: string;
+  city: City;
+  /** The accommodation dashboard for `city`. */
   dashboard: Dashboard;
+  /** Arrival rows by date; rows for the other city are ignored. */
   arrivals: Record<string, ArrivalRow[]>;
+  /** Transfers between the cities by date; moves out of `city` are ignored. */
   transfers: Record<string, TransferRow[]>;
   rules?: Rules;
 }
@@ -351,17 +430,40 @@ function nkerpWhen(ms: number, date: string): string {
   return localDate(ms) === date ? time12(ms) : `${weekdayShort(ms)} ${time12(ms)}`;
 }
 
+function arrivalHow(r: ArrivalRow, date: string): string {
+  const port = classifyPort(r.ArrivalPort);
+  const label = port === 'safwan'
+    ? 'Safwan border'
+    : port === 'unknown' ? cleanName(r.ArrivalPort) || 'Unknown port' : PORT_LABEL[port];
+  const ms = parseLocal(r.ArrivalTimeWithTimeZone);
+  const bits = [label, normaliseFlight(r.FlightCode) ?? 'by road'];
+  if (ms !== null) bits.push(nkerpWhen(ms, date));
+  return bits.join(' · ');
+}
+
+function transferHow(r: TransferRow, date: string): string {
+  const leave = parseLocal(r.LeaveTime);
+  const reach = parseLocal(r.ReachTime);
+  const from = `From ${placeName(r.SubVenueFrom)}`;
+  if (leave !== null) return `${from} · leaves ${nkerpWhen(leave, date)}`;
+  if (reach !== null) return `${from} · NKERP time ${nkerpWhen(reach, date)}`;
+  return `${from} · time not set`;
+}
+
 export function computeArrivals(input: ArrivalsInput): ArrivalsResult {
-  const { date, dashboard, arrivals, transfers } = input;
-  const rules = input.rules ?? DEFAULT_RULES;
+  const { date, city, dashboard, arrivals, transfers } = input;
+  const rules = input.rules ?? DEFAULT_RULES[city];
 
   const shown: TourArrival[] = [];
   const safwan: SafwanTour[] = [];
+  /** Every transport row the dashboard tours were matched to, on any of the candidate days. */
+  const used = new Set<ArrivalRow | TransferRow>();
 
   for (const dashDate of candidateDates(date)) {
     for (const tour of newFaizTours(dashboard, dashDate)) {
-      const match = matchTransport(tour.TourId, dashDate, arrivals, transfers);
-      const a = tourArrival(tour, dashDate, match, rules);
+      const match = matchTransport(tour.TourId, dashDate, city, arrivals, transfers);
+      if (match.kind !== 'none') used.add(match.row);
+      const a = tourArrival(tour, dashDate, city, match, rules);
       if ('safwan' in a) {
         if (dashDate === date) safwan.push(a.safwan);
         continue;
@@ -391,13 +493,19 @@ export function computeArrivals(input: ArrivalsInput): ArrivalsResult {
     let start: number | null = null;
     let end: number | null = null;
     if (first.mode && latest !== null && !first.warning) {
-      ({ start, end } = faizWindow(first.mode, latest, rules));
+      ({ start, end } = first.exact
+        ? { start: roundTo15(latest), end: roundTo15(latest) }
+        : faizWindow(first.mode, latest, rules));
     }
 
     let how: string;
     if (first.wayKey === 'none') how = 'Not in NKERP transport';
-    else if (first.mode === 'najafsub') how = `From Najaf · ${latest === null ? 'time not set' : nkerpWhen(latest, date)}`;
-    else {
+    else if (first.mode === 'transfer') {
+      const from = `From ${first.fromLabel ?? 'the other city'}`;
+      how = latest === null
+        ? `${from} · time not set`
+        : `${from} · ${first.exact ? 'NKERP time' : 'leaves'} ${nkerpWhen(latest, date)}`;
+    } else {
       const bits = [first.portLabel ?? 'Airport', first.flight ?? 'by road'];
       if (latest !== null) bits.push(nkerpWhen(latest, date));
       how = bits.join(' · ');
@@ -427,15 +535,33 @@ export function computeArrivals(input: ArrivalsInput): ArrivalsResult {
     (a, b) => a.sortStart - b.sortStart || b.people - a.people || a.group.localeCompare(b.group),
   );
 
+  // Cross-check against NKERP's own transport lists: anyone they bring to this
+  // city on `date` with Faiz people must be accounted for above (on this day
+  // or the one beside it, or as a Safwan arrival). Whoever is not is reported,
+  // never dropped.
+  const unlisted: UnlistedTour[] = [];
+  for (const r of arrivals[date] ?? []) {
+    if (!isIn(city, r.SubVenue) || !(r.PaxRequiredAcc > 0) || used.has(r)) continue;
+    unlisted.push({
+      tourNo: tourNumber(r.TourReferenceNo), group: shortName(r.OfficeName), faiz: r.PaxRequiredAcc,
+      how: arrivalHow(r, date),
+    });
+  }
+  for (const r of transfers[date] ?? []) {
+    if (!isIn(city, r.SubVenueTo) || isIn(city, r.SubVenueFrom) || !(r.PaxRequiredAcc > 0) || used.has(r)) continue;
+    unlisted.push({
+      tourNo: tourNumber(r.TourReferenceNo), group: shortName(r.OfficeName), faiz: r.PaxRequiredAcc,
+      how: transferHow(r, date),
+    });
+  }
+
   const total = groups.reduce((s, g) => s + g.people, 0);
   return {
     date,
+    city,
     groups: groups.map(({ sortStart: _s, ...g }) => g),
     total,
     safwan: { people: safwan.reduce((s, t) => s + t.faiz, 0), tours: safwan },
+    unlisted: { people: unlisted.reduce((s, t) => s + t.faiz, 0), tours: unlisted },
   };
-}
-
-export function modeLabel(mode: Mode): string {
-  return MODE_LABEL[mode];
 }

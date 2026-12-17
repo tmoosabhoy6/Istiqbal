@@ -1,26 +1,43 @@
 'use strict';
 
-// ---- Settings (travel-time rules), saved in this browser ------------------
+// ---- The two Faiz houses, and their travel-time rules (saved in this browser)
 
-const MODES = [
-  { id: 'baghdad', label: 'Baghdad airport', exit: 60, driveMin: 120, driveMax: 150 },
-  { id: 'najaf', label: 'Najaf airport', exit: 45, driveMin: 90, driveMax: 120 },
-  { id: 'basra', label: 'Basra airport', exit: 60, driveMin: 330, driveMax: 360 },
-  { id: 'najafsub', label: 'From Najaf', exit: 0, driveMin: 90, driveMax: 120, noExit: true },
+const CITIES = [
+  {
+    id: 'karbala', label: 'Karbala', settingsKey: 'faiz-arrivals:rules:v1', param: 'rules',
+    modes: [
+      { id: 'baghdad', label: 'Baghdad airport', exit: 60, driveMin: 120, driveMax: 150 },
+      { id: 'najaf', label: 'Najaf airport', exit: 45, driveMin: 90, driveMax: 120 },
+      { id: 'basra', label: 'Basra airport', exit: 60, driveMin: 330, driveMax: 360 },
+      { id: 'transfer', label: 'From Najaf', exit: 0, driveMin: 90, driveMax: 120, noExit: true },
+    ],
+  },
+  {
+    id: 'najaf', label: 'Najaf', settingsKey: 'faiz-arrivals:rules:najaf:v1', param: 'najafRules',
+    modes: [
+      { id: 'baghdad', label: 'Baghdad airport', exit: 60, driveMin: 150, driveMax: 180 },
+      { id: 'najaf', label: 'Najaf airport', exit: 45, driveMin: 15, driveMax: 30 },
+      { id: 'basra', label: 'Basra airport', exit: 60, driveMin: 270, driveMax: 300 },
+      { id: 'transfer', label: 'From Karbala', exit: 0, driveMin: 90, driveMax: 120, noExit: true },
+    ],
+  },
 ];
-const SETTINGS_KEY = 'faiz-arrivals:rules:v1';
+const CITY_KEY = 'faiz-arrivals:city';
+const cityOf = (id) => CITIES.find((c) => c.id === id) || CITIES[0];
+const isCity = (id) => CITIES.some((c) => c.id === id);
 
-function defaultRules() {
-  return Object.fromEntries(MODES.map((m) => [m.id, { exit: m.exit, driveMin: m.driveMin, driveMax: m.driveMax }]));
+function defaultRules(city) {
+  return Object.fromEntries(city.modes.map((m) => [m.id, { exit: m.exit, driveMin: m.driveMin, driveMax: m.driveMax }]));
 }
 
-function loadRules() {
-  const rules = defaultRules();
+function loadRules(city) {
+  const rules = defaultRules(city);
   try {
-    const saved = JSON.parse(localStorage.getItem(SETTINGS_KEY) || 'null');
+    const saved = JSON.parse(localStorage.getItem(city.settingsKey) || 'null');
     if (saved && typeof saved === 'object') {
-      for (const m of MODES) {
-        const r = saved[m.id];
+      for (const m of city.modes) {
+        // Settings saved before Najaf was added call the drive between the cities "najafsub".
+        const r = saved[m.id] || (m.id === 'transfer' ? saved.najafsub : null);
         if (r && [r.exit, r.driveMin, r.driveMax].every((n) => Number.isInteger(n) && n >= 0 && n <= 1440) && r.driveMax >= r.driveMin) {
           rules[m.id] = { exit: m.noExit ? 0 : r.exit, driveMin: r.driveMin, driveMax: r.driveMax };
         }
@@ -30,12 +47,21 @@ function loadRules() {
   return rules;
 }
 
-function rulesParam(rules) {
-  return MODES.map((m) => `${m.id}:${rules[m.id].exit}:${rules[m.id].driveMin}:${rules[m.id].driveMax}`).join(';');
+function rulesParam(city, rules) {
+  return city.modes.map((m) => `${m.id}:${rules[m.id].exit}:${rules[m.id].driveMin}:${rules[m.id].driveMax}`).join(';');
 }
 
-function isDefaultRules(rules) {
-  return rulesParam(rules) === rulesParam(defaultRules());
+function isDefaultRules(city, rules) {
+  return rulesParam(city, rules) === rulesParam(city, defaultRules(city));
+}
+
+function savedCity() {
+  try {
+    const c = localStorage.getItem(CITY_KEY);
+    return isCity(c) ? c : 'karbala';
+  } catch {
+    return 'karbala';
+  }
 }
 
 // ---- Dates & times --------------------------------------------------------
@@ -108,7 +134,8 @@ function svg(path) {
 const $ = (id) => document.getElementById(id);
 const state = {
   date: iraqToday(),
-  rules: loadRules(),
+  city: savedCity(),
+  rules: Object.fromEntries(CITIES.map((c) => [c.id, loadRules(c)])),
   data: null,
   error: null,
   loading: false,
@@ -129,7 +156,9 @@ async function load() {
   }
   try {
     const q = new URLSearchParams({ date: state.date });
-    if (!isDefaultRules(state.rules)) q.set('rules', rulesParam(state.rules));
+    for (const c of CITIES) {
+      if (!isDefaultRules(c, state.rules[c.id])) q.set(c.param, rulesParam(c, state.rules[c.id]));
+    }
     const res = await fetch(`/api/arrivals?${q}`, { headers: { Accept: 'application/json' }, cache: 'no-store' });
     const body = await res.json().catch(() => null);
     if (id !== state.request) return;
@@ -137,6 +166,7 @@ async function load() {
       throw Object.assign(new Error(body?.error || `The server answered ${res.status}.`), { kind: body?.kind });
     }
     if (body.date !== state.date) return;
+    if (!body.cities || CITIES.some((c) => !body.cities[c.id])) throw new Error('The server sent an incomplete answer. Press Refresh.');
     state.data = body;
   } catch (err) {
     if (id !== state.request) return;
@@ -155,15 +185,40 @@ async function load() {
   }
 }
 
+function syncUrl() {
+  const url = new URL(window.location.href);
+  if (state.date === iraqToday()) url.searchParams.delete('date');
+  else url.searchParams.set('date', state.date);
+  if (state.city === 'karbala') url.searchParams.delete('city');
+  else url.searchParams.set('city', state.city);
+  history.replaceState(null, '', url);
+}
+
 function setDate(date) {
   if (!isIsoDate(date) || date === state.date) return;
   state.date = date;
   state.open.clear();
-  const url = new URL(window.location.href);
-  if (date === iraqToday()) url.searchParams.delete('date');
-  else url.searchParams.set('date', date);
-  history.replaceState(null, '', url);
+  syncUrl();
   load();
+}
+
+// Both houses come in one answer, so switching needs no new load.
+function setCity(city) {
+  if (!isCity(city) || city === state.city) return;
+  state.city = city;
+  state.open.clear();
+  try { localStorage.setItem(CITY_KEY, city); } catch { /* not saved */ }
+  syncUrl();
+  renderSettings();
+  renderControls();
+  renderSheet();
+}
+
+/** The loaded list for the chosen date and house, or null. */
+function current() {
+  const d = state.data;
+  if (!d || d.date !== state.date) return null;
+  return { ...d.cities[state.city], today: d.today, fetchedAt: d.fetchedAt };
 }
 
 // ---- Rendering -------------------------------------------------------------
@@ -178,6 +233,15 @@ function renderControls() {
   if (state.loading) f.textContent = state.data ? 'Refreshing from NKERP…' : 'Loading from NKERP… the accommodation dashboard can take 10–20 seconds';
   else if (state.error) f.textContent = 'Could not load from NKERP';
   else if (state.data) f.textContent = fetchedLabel(state.data.fetchedAt);
+
+  const loaded = state.data && state.data.date === state.date ? state.data : null;
+  for (const c of CITIES) {
+    const btn = document.querySelector(`.city[data-city="${c.id}"]`);
+    const total = loaded ? loaded.cities[c.id].total : null;
+    btn.setAttribute('aria-pressed', String(c.id === state.city));
+    btn.setAttribute('aria-label', `Faiz ${c.label}${total === null ? '' : `, ${total} arriving`}`);
+    $(`count-${c.id}`).textContent = total === null ? '–' : total;
+  }
 }
 
 function transportTag(t) {
@@ -188,14 +252,23 @@ function transportTag(t) {
 }
 
 function tourItem(t) {
-  const how = t.nkerpTime
-    ? [t.port === 'Najaf' && !t.flight ? 'Najaf → Karbala' : t.port, t.flight, t.nkerpTimeText ? `NKERP ${t.nkerpTimeText}` : null]
-    : [t.via];
+  const here = cityOf(state.city).label;
+  let how;
+  if (t.kind === 'transfer') {
+    how = [t.via, t.nkerpTimeText ? `leaves ${t.nkerpTimeText}` : null, t.reachTimeText ? `NKERP ${here} time ${t.reachTimeText}` : null];
+  } else if (t.kind === 'arrival') {
+    how = [t.port, t.flight, t.nkerpTimeText ? `NKERP ${t.nkerpTimeText}` : null];
+  } else {
+    how = [t.via];
+  }
   return h('li', { class: 'tour' },
     h('div', { class: 'tour-top' },
       h('span', { class: 'tour-no' }, t.tourNo),
       t.leader ? h('span', { class: 'tour-leader' }, t.leader) : null),
-    h('div', { class: 'tour-split' }, `${t.faiz} Faiz · ${t.hotel} hotel`),
+    h('div', { class: 'tour-split' }, `${t.faiz} Faiz · ${t.hotel} hotel`,
+      t.transportFaiz !== null && t.transportFaiz !== undefined
+        ? [' ', h('span', { class: 'tag warn' }, `NKERP transport list says ${t.transportFaiz} Faiz`)]
+        : null),
     h('div', { class: 'tour-meta' }, how.filter(Boolean).join(' · ')),
     h('div', {}, transportTag(t)));
 }
@@ -240,12 +313,14 @@ function skeletonRows() {
 
 function renderSheet() {
   const today = state.data?.today || iraqToday();
+  const city = cityOf(state.city);
+  $('sheet-title').textContent = `Arrivals at Faiz ${city.label}`;
   $('day-label').textContent = dayLabel(state.date, today);
   const rows = $('rows');
   const sheet = $('sheet');
   sheet.setAttribute('aria-busy', String(state.loading && !state.data));
 
-  const d = state.data && state.data.date === state.date ? state.data : null;
+  const d = current();
   if (state.error && !d) {
     rows.replaceChildren(h('li', { class: 'error-box', role: 'alert' },
       h('p', {}, state.error.message),
@@ -257,7 +332,7 @@ function renderSheet() {
     rows.replaceChildren(...skeletonRows());
     $('total').textContent = '–';
   } else if (!d.groups.length) {
-    rows.replaceChildren(h('li', { class: 'empty' }, h('strong', {}, 'No Faiz arrivals on this date')));
+    rows.replaceChildren(h('li', { class: 'empty' }, h('strong', {}, `No Faiz ${city.label} arrivals on this date`)));
     $('total').textContent = '0';
   } else {
     rows.replaceChildren(...d.groups.map(groupItem));
@@ -266,6 +341,21 @@ function renderSheet() {
 
   if (state.error && d) {
     $('fetched').textContent = `Refresh failed: ${state.error.message} Showing ${fetchedLabel(d.fetchedAt).toLowerCase()}.`;
+  }
+
+  // Cross-check: people NKERP's own arrival and transfer lists bring here on
+  // this date who are not in the list above. Never hidden.
+  const check = $('check');
+  if (d && d.unlisted && d.unlisted.people > 0) {
+    const n = d.unlisted.people;
+    check.replaceChildren(
+      h('strong', {}, `Check in NKERP: ${n} more Faiz ${n === 1 ? 'person is' : 'people are'} in NKERP’s transport lists for this date`),
+      h('span', {}, `Not counted above, because the accommodation dashboard does not show ${n === 1 ? 'this tour' : 'these tours'} as new at Faiz ${city.label} on this date.`),
+      h('ul', {}, d.unlisted.tours.map((t) => h('li', {}, `${t.group} ${t.tourNo} · ${t.faiz} Faiz · ${t.how}`))));
+    check.hidden = false;
+  } else {
+    check.replaceChildren();
+    check.hidden = true;
   }
 
   const ns = $('not-shown');
@@ -341,7 +431,7 @@ async function drawImage(d) {
   ctx.fillRect(0, 0, W, HEAD);
   ctx.fillStyle = '#fff';
   ctx.font = `600 32px ${FONT}`;
-  ctx.fillText('Arrivals at Faiz', PAD, 52);
+  ctx.fillText(`Arrivals at Faiz ${cityOf(d.city).label}`, PAD, 52);
   ctx.fillStyle = C.soft;
   ctx.font = `400 18px ${FONT}`;
   ctx.fillText(dayLabel(d.date, d.today), PAD, 84);
@@ -366,7 +456,7 @@ async function drawImage(d) {
     ctx.fillStyle = C.ink;
     ctx.font = `500 19px ${FONT}`;
     ctx.textAlign = 'center';
-    ctx.fillText('No Faiz arrivals on this date', W / 2, y + EMPTY / 2 + 7);
+    ctx.fillText(`No Faiz ${cityOf(d.city).label} arrivals on this date`, W / 2, y + EMPTY / 2 + 7);
     ctx.textAlign = 'left';
     y += EMPTY;
   } else {
@@ -426,11 +516,11 @@ async function drawImage(d) {
 }
 
 function fileName(d) {
-  return `faiz-arrivals-${d.date}.png`;
+  return `faiz-${d.city}-arrivals-${d.date}.png`;
 }
 
 async function downloadImage() {
-  const d = state.data;
+  const d = current();
   if (!d) return;
   const btn = $('download');
   btn.disabled = true;
@@ -443,17 +533,17 @@ async function downloadImage() {
     a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 10000);
   } finally {
-    btn.disabled = !state.data;
+    btn.disabled = !current();
   }
 }
 
 async function shareImage() {
-  const d = state.data;
+  const d = current();
   if (!d) return;
   const blob = await drawImage(d);
   const file = new File([blob], fileName(d), { type: 'image/png' });
   try {
-    await navigator.share({ files: [file], title: 'Arrivals at Faiz' });
+    await navigator.share({ files: [file], title: `Arrivals at Faiz ${cityOf(d.city).label}` });
   } catch (err) {
     if (err?.name !== 'AbortError') downloadImage();
   }
@@ -462,9 +552,12 @@ async function shareImage() {
 // ---- Settings form ---------------------------------------------------------
 
 function renderSettings() {
+  const city = cityOf(state.city);
+  $('settings-title').textContent = `Travel-time settings · Faiz ${city.label}`;
+  $('settings-hint').textContent = `How long each way of coming takes to reach Faiz ${city.label} after the NKERP time. Saved on this device only.`;
   const container = $('rule-rows');
-  container.replaceChildren(...MODES.map((m) => {
-    const r = state.rules[m.id];
+  container.replaceChildren(...city.modes.map((m) => {
+    const r = state.rules[city.id][m.id];
     const input = (field, label, disabled) => h('label', {},
       h('span', { class: 'rule-label' }, label),
       h('input', {
@@ -485,7 +578,7 @@ function renderSettings() {
 function readForm() {
   const rules = {};
   let ok = true;
-  for (const m of MODES) {
+  for (const m of cityOf(state.city).modes) {
     const get = (f) => $('settings-form').elements[`${m.id}.${f}`];
     const vals = {};
     for (const f of ['exit', 'driveMin', 'driveMax']) {
@@ -525,16 +618,18 @@ function saveSettings(e) {
     $('saved').textContent = 'Fix the highlighted numbers. “Drive to” must be at least “Drive from”.';
     return;
   }
-  state.rules = rules;
-  if (isDefaultRules(rules)) localStorage.removeItem(SETTINGS_KEY);
-  else localStorage.setItem(SETTINGS_KEY, JSON.stringify(rules));
+  const city = cityOf(state.city);
+  state.rules[city.id] = rules;
+  if (isDefaultRules(city, rules)) localStorage.removeItem(city.settingsKey);
+  else localStorage.setItem(city.settingsKey, JSON.stringify(rules));
   $('saved').textContent = 'Saved. Times updated.';
   load();
 }
 
 function resetSettings() {
-  state.rules = defaultRules();
-  localStorage.removeItem(SETTINGS_KEY);
+  const city = cityOf(state.city);
+  state.rules[city.id] = defaultRules(city);
+  localStorage.removeItem(city.settingsKey);
   renderSettings();
   $('saved').textContent = 'Back to the default times.';
   load();
@@ -543,14 +638,17 @@ function resetSettings() {
 // ---- Start -----------------------------------------------------------------
 
 function start() {
-  const q = new URL(window.location.href).searchParams.get('date');
+  const params = new URL(window.location.href).searchParams;
+  const q = params.get('date');
   if (isIsoDate(q)) state.date = q;
+  if (isCity(params.get('city'))) state.city = params.get('city');
 
   $('prev').addEventListener('click', () => setDate(addDays(state.date, -1)));
   $('next').addEventListener('click', () => setDate(addDays(state.date, 1)));
   $('today').addEventListener('click', () => setDate(iraqToday()));
   $('date').addEventListener('change', (e) => setDate(e.target.value));
   $('refresh').addEventListener('click', load);
+  for (const btn of document.querySelectorAll('.city')) btn.addEventListener('click', () => setCity(btn.dataset.city));
   $('download').addEventListener('click', downloadImage);
   $('share').addEventListener('click', shareImage);
   $('settings-form').addEventListener('submit', saveSettings);

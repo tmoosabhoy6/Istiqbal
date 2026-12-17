@@ -38,6 +38,8 @@ export function parseLocal(s: string | null | undefined): number | null {
   if (!s) return null;
   const m = /^(\d{4}-\d{2}-\d{2})T(\d{2}):(\d{2})/.exec(s);
   if (!m) return null;
+  // NKERP writes an unset time as "0001-01-01T00:00:00".
+  if (m[1] < '2000') return null;
   const ms = Date.parse(`${m[1]}T${m[2]}:${m[3]}:00Z`);
   return Number.isNaN(ms) ? null : ms;
 }
