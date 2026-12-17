@@ -166,7 +166,9 @@ async function load() {
       throw Object.assign(new Error(body?.error || `The server answered ${res.status}.`), { kind: body?.kind });
     }
     if (body.date !== state.date) return;
-    if (!body.cities || CITIES.some((c) => !body.cities[c.id])) throw new Error('The server sent an incomplete answer. Press Refresh.');
+    if (CITIES.some((c) => !Array.isArray(body.cities?.[c.id]?.direct))) {
+      throw new Error('The server sent an incomplete answer. Press Refresh.');
+    }
     state.data = body;
   } catch (err) {
     if (id !== state.request) return;
