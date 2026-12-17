@@ -1,8 +1,8 @@
 // Faiz Arrivals — one Cloudflare Worker: the page and /api/arrivals (Faiz Najaf and Faiz Karbala).
 
 import { parseRules } from './arrivals';
-import { arrivalsFor } from './load';
-import { NkerpClient, NkerpError, NkerpLoginRejected } from './nkerp';
+import { MAX_DAYS, arrivalsForRange } from './load';
+import { NkerpClient, NkerpError, NkerpLoginRejected, NkerpSession } from './nkerp';
 import { STATIC } from './static.generated';
 import { addDays, iraqToday, isIsoDate } from './time';
 
@@ -11,13 +11,9 @@ export interface Env {
   NKERP_PASSWORD: string;
 }
 
-// One NKERP session per Worker isolate. The getter always reads the current
-// secrets, so a changed secret is picked up without restarting.
-let currentEnv: Env | null = null;
-const nkerp = new NkerpClient(() => ({
-  loginId: currentEnv?.NKERP_LOGIN_ID ?? '',
-  password: currentEnv?.NKERP_PASSWORD ?? '',
-}));
+// One NKERP login per Worker isolate, and one client per request: a request
+// must never wait on a read that another request started (see nkerp.ts).
+const session = new NkerpSession();
 
 const SECURITY_HEADERS: Record<string, string> = {
   'X-Content-Type-Options': 'nosniff',
@@ -54,7 +50,7 @@ function redirect(to: string): Response {
   return withHeaders(new Response(null, { status: 303, headers: { Location: to } }), { 'Cache-Control': 'no-store' });
 }
 
-async function handleArrivals(url: URL): Promise<Response> {
+async function handleArrivals(url: URL, env: Env): Promise<Response> {
   const today = iraqToday();
   const date = url.searchParams.get('date') ?? today;
   if (!isIsoDate(date)) return json({ error: 'Use a date like 2026-12-17.', kind: 'bad-request' }, 400);
@@ -62,16 +58,33 @@ async function handleArrivals(url: URL): Promise<Response> {
   if (date < addDays(today, -400) || date > addDays(today, 400)) {
     return json({ error: 'Pick a date within a year of today.', kind: 'bad-request' }, 400);
   }
+  // `days` asks for that many dates from `date` in one answer, so the page can
+  // step between them without another read of NKERP.
+  const daysParam = url.searchParams.get('days');
+  const count = daysParam === null ? 1 : Number(daysParam);
+  if (!Number.isInteger(count) || count < 1 || count > MAX_DAYS) {
+    return json({ error: `Ask for 1 to ${MAX_DAYS} days.`, kind: 'bad-request' }, 400);
+  }
   // `rules` is Karbala's travel times (its name from before Najaf was added).
   const rules = {
     karbala: parseRules(url.searchParams.get('rules'), 'karbala'),
     najaf: parseRules(url.searchParams.get('najafRules'), 'najaf'),
   };
+  // The secrets are read when a login happens, so a changed secret is picked up.
+  const nkerp = new NkerpClient(
+    () => ({ loginId: env.NKERP_LOGIN_ID ?? '', password: env.NKERP_PASSWORD ?? '' }),
+    undefined,
+    undefined,
+    session,
+  );
   try {
-    const result = await arrivalsFor(nkerp, date, rules);
-    // Karbala's list is also spread at the top level, so a page that was
-    // opened before Najaf was added keeps working until it is reloaded.
-    return json({ ...result.cities.karbala, ...result, today, rules });
+    const result = await arrivalsForRange(nkerp, date, count, rules);
+    if (daysParam !== null) return json({ ...result, from: date, today, rules });
+    // A page that was opened before several days came in one answer asks
+    // without `days` and reads one date; before Najaf was added it read
+    // Karbala's list from the top level. Both keep working until reloaded.
+    const day = result.days[0];
+    return json({ ...day.cities.karbala, ...day, fetchedAt: result.fetchedAt, today, rules });
   } catch (err) {
     if (err instanceof NkerpLoginRejected) {
       console.error('NKERP login rejected');
@@ -92,13 +105,12 @@ async function handleArrivals(url: URL): Promise<Response> {
 
 export default {
   async fetch(req: Request, env: Env): Promise<Response> {
-    currentEnv = env;
     const url = new URL(req.url);
 
     // Old sign-in links go straight to the app.
     if (url.pathname === '/login' || url.pathname === '/logout') return redirect('/');
 
-    if (url.pathname === '/api/arrivals' && req.method === 'GET') return handleArrivals(url);
+    if (url.pathname === '/api/arrivals' && req.method === 'GET') return handleArrivals(url, env);
     if (url.pathname.startsWith('/api/')) return json({ error: 'Not found', kind: 'bad-request' }, 404);
     if (req.method !== 'GET' && req.method !== 'HEAD') return withHeaders(new Response('Method not allowed', { status: 405 }));
 

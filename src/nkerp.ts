@@ -3,8 +3,12 @@
 // - Only the endpoints in ALLOWED can ever be called. Some NKERP endpoints
 //   change data (even some GETs), so everything else is refused before any
 //   network request is made.
-// - Session cookies live in memory for the life of the Worker isolate.
-// - On HTTP 401 it logs in again once and retries the read once.
+// - Session cookies and finished reads live in memory for the life of the
+//   Worker isolate (NkerpSession). A read that is still running is never
+//   shared between requests: Cloudflare cancels it when the request that
+//   started it ends, and any other request waiting on it would fail.
+// - When NKERP no longer accepts the session (HTTP 401/403 or "Access
+//   Denied") it logs in again once and retries the read once.
 // - A wrong-password answer stops everything (no retry), so the NKERP account
 //   cannot be locked out by repeated refreshes.
 // - Credentials come from Worker secrets only and are never logged or returned.
@@ -64,25 +68,49 @@ async function sha256(s: string): Promise<string> {
   return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-export class NkerpClient {
-  private cookies = new Map<string, string>();
-  private loggedIn = false;
-  private loginInFlight: Promise<void> | null = null;
+/** A finished read and when it finished. */
+export interface Kept<T> {
+  data: T;
+  at: number;
+}
+
+/**
+ * What is remembered between requests: the NKERP login and finished reads.
+ * Plain data only, never a promise, so nothing here depends on a request
+ * that may already have ended.
+ */
+export class NkerpSession {
+  cookies = new Map<string, string>();
+  loggedIn = false;
+  /** Goes up with every login, so a read can tell that another one already logged in again. */
+  logins = 0;
   /** Set once NKERP rejects these credentials; keyed by a hash so a new secret clears it. */
-  private rejected: { fingerprint: string; message: string } | null = null;
-  private cache = new Map<string, { at: number; promise: Promise<unknown> }>();
+  rejected: { fingerprint: string; message: string } | null = null;
+  kept = new Map<string, Kept<unknown>>();
+}
+
+/** NKERP's answer when it no longer accepts the session. */
+function sessionLost(r: { status: number; json: unknown }): boolean {
+  return r.status === 401 || r.status === 403 || /access denied/i.test(messageOf(r.json, ''));
+}
+
+/**
+ * Make one per request (sharing the isolate's NkerpSession): reads that are
+ * still running are shared only inside the client that started them.
+ */
+export class NkerpClient {
+  private loginInFlight: Promise<void> | null = null;
+  private inFlight = new Map<string, Promise<Kept<unknown>>>();
 
   constructor(
     private readonly creds: () => Credentials,
     private readonly fetchImpl: Fetch = (...a) => fetch(...a),
     private readonly now: () => number = Date.now,
+    private readonly session = new NkerpSession(),
   ) {}
 
-  private cookieHeader(): string {
-    return [...this.cookies].map(([k, v]) => `${k}=${v}`).join('; ');
-  }
 
-  private keepCookies(res: Response): void {
+  private keepCookies(res: Response, jar: Map<string, string>): void {
     const hdrs = res.headers as Headers & { getSetCookie?: () => string[]; getAll?: (n: string) => string[] };
     const list = typeof hdrs.getSetCookie === 'function'
       ? hdrs.getSetCookie()
@@ -92,11 +120,16 @@ export class NkerpClient {
     for (const c of list) {
       const [pair] = c.split(';');
       const i = pair.indexOf('=');
-      if (i > 0) this.cookies.set(pair.slice(0, i).trim(), pair.slice(i + 1).trim());
+      if (i > 0) jar.set(pair.slice(0, i).trim(), pair.slice(i + 1).trim());
     }
   }
 
-  private async raw(method: Method, path: string, body?: unknown): Promise<{ status: number; json: unknown }> {
+  private async raw(
+    method: Method,
+    path: string,
+    body?: unknown,
+    jar: Map<string, string> = this.session.cookies,
+  ): Promise<{ status: number; json: unknown }> {
     if (!isAllowed(method, path)) {
       throw new NkerpError(`Blocked: ${method} ${path} is not on the read-only allowlist`);
     }
@@ -107,12 +140,12 @@ export class NkerpClient {
         'Content-Type': 'application/json',
         Origin: ORIGIN,
         Referer: `${ORIGIN}/`,
-        ...(this.cookies.size ? { Cookie: this.cookieHeader() } : {}),
+        ...(jar.size ? { Cookie: [...jar].map(([k, v]) => `${k}=${v}`).join('; ') } : {}),
       },
       body: body === undefined ? undefined : JSON.stringify(body),
       signal: AbortSignal.timeout(TIMEOUT_MS),
     });
-    this.keepCookies(res);
+    this.keepCookies(res, jar);
     const text = await res.text();
     let json: unknown = null;
     try {
@@ -129,17 +162,19 @@ export class NkerpClient {
       throw new NkerpLoginRejected('NKERP_LOGIN_ID or NKERP_PASSWORD is not set on the Worker.');
     }
     const fingerprint = await sha256(`${creds.loginId}\u0000${creds.password}`);
-    if (this.rejected && this.rejected.fingerprint === fingerprint) {
-      throw new NkerpLoginRejected(this.rejected.message);
+    const rejected = this.session.rejected;
+    if (rejected && rejected.fingerprint === fingerprint) {
+      throw new NkerpLoginRejected(rejected.message);
     }
 
-    this.cookies.clear();
-    this.loggedIn = false;
+    // The new session's cookies are collected on their own and only replace
+    // the old ones once the login is complete.
+    const jar = new Map<string, string>();
     const { status, json } = await this.raw('POST', 'api/accounts/Login', {
       LocalUTCTime: new Date(this.now()).toISOString(),
       LoginId: creds.loginId,
       Password: creds.password,
-    });
+    }, jar);
     const b = json as { IsError?: boolean; ReturnStatus?: boolean; IsAuthenicated?: boolean; Role?: string; UserId?: unknown };
 
     if (status >= 500 || json === null) {
@@ -147,7 +182,7 @@ export class NkerpClient {
     }
     if (status >= 400 || b?.IsError || b?.ReturnStatus !== true || b?.IsAuthenicated !== true) {
       const message = `NKERP refused the login: ${messageOf(b, `HTTP ${status}`)}`;
-      this.rejected = { fingerprint, message };
+      this.session.rejected = { fingerprint, message };
       throw new NkerpLoginRejected(message);
     }
 
@@ -155,16 +190,18 @@ export class NkerpClient {
     const role = ROLE_PREFERENCE.find((r) => roles.includes(r));
     if (!role) throw new NkerpError('This NKERP account has none of the roles 74, 73, 67 or 12.');
 
-    const sec = await this.raw('GET', `api/user/GetSectionIdByGroupId/${role}`);
+    const sec = await this.raw('GET', `api/user/GetSectionIdByGroupId/${role}`, undefined, jar);
     if (sec.status >= 400) throw new NkerpError(`NKERP role setup failed (HTTP ${sec.status}).`, sec.status);
 
-    this.cookies.set('GroupId', role);
-    this.cookies.set('UserId', String(b.UserId ?? ''));
-    this.loggedIn = true;
+    jar.set('GroupId', role);
+    jar.set('UserId', String(b.UserId ?? ''));
+    this.session.cookies = jar;
+    this.session.loggedIn = true;
+    this.session.logins += 1;
   }
 
   private ensureLogin(): Promise<void> {
-    if (this.loggedIn) return Promise.resolve();
+    if (this.session.loggedIn) return Promise.resolve();
     this.loginInFlight ??= this.login().finally(() => {
       this.loginInFlight = null;
     });
@@ -172,19 +209,23 @@ export class NkerpClient {
   }
 
   private relogin(): Promise<void> {
-    this.loggedIn = false;
+    this.session.loggedIn = false;
     return this.ensureLogin();
   }
 
-  /** One read, with a single re-login on HTTP 401. */
+  /** One read, with a single re-login when NKERP no longer accepts the session. */
   async read<T>(method: Method, path: string, body?: unknown): Promise<T> {
     if (path === 'api/accounts/Login' || path.startsWith('api/user/GetSectionIdByGroupId')) {
       throw new NkerpError('Login endpoints are not readable directly');
     }
     await this.ensureLogin();
+    const logins = this.session.logins;
     let r = await this.raw(method, path, body);
-    if (r.status === 401) {
-      await this.relogin();
+    if (sessionLost(r)) {
+      // NKERP drops an idle session and then answers "Access Denied". If a
+      // read beside this one has already logged in again, just use that.
+      if (this.session.logins === logins) await this.relogin();
+      else await this.ensureLogin();
       r = await this.raw(method, path, body);
     }
     const b = r.json as { IsError?: boolean; ReturnStatus?: boolean };
@@ -197,33 +238,34 @@ export class NkerpClient {
     return r.json as T;
   }
 
-  /** Is there a result (or a read in flight) for `key` from the last ~60 s? */
-  isFresh(key: string): boolean {
-    const hit = this.cache.get(key);
-    return !!hit && this.now() - hit.at < CACHE_TTL_MS;
+  /** The finished read for `key` from the last ~60 s, if there is one. */
+  fresh<T>(key: string): Kept<T> | undefined {
+    const hit = this.session.kept.get(key);
+    return hit && this.now() - hit.at < CACHE_TTL_MS ? (hit as Kept<T>) : undefined;
   }
 
-  /** The cached entry for `key`, fresh or not. */
-  entry<T>(key: string): { at: number; promise: Promise<T> } | undefined {
-    return this.cache.get(key) as { at: number; promise: Promise<T> } | undefined;
-  }
-
-  /** Store a read in the cache. A failed read is dropped so the next request tries again. */
-  prime<T>(key: string, promise: Promise<T>): { at: number; promise: Promise<T> } {
+  /** Keep a finished read for the requests that follow. */
+  keep<T>(key: string, data: T): Kept<T> {
     const now = this.now();
-    const entry = { at: now, promise: promise as Promise<unknown> };
-    this.cache.set(key, entry);
-    entry.promise.catch(() => {
-      if (this.cache.get(key) === entry) this.cache.delete(key);
-    });
+    const kept = { data, at: now };
+    this.session.kept.set(key, kept);
     // Drop old entries so memory stays small.
-    for (const [k, v] of this.cache) if (now - v.at > CACHE_TTL_MS * 5) this.cache.delete(k);
-    return entry as { at: number; promise: Promise<T> };
+    for (const [k, v] of this.session.kept) if (now - v.at > CACHE_TTL_MS * 5) this.session.kept.delete(k);
+    return kept;
   }
 
-  /** Shares one result for ~60 s per key. Returns when the data was fetched. */
-  async cached<T>(key: string, load: () => Promise<T>): Promise<{ data: T; at: number }> {
-    const hit = this.isFresh(key) ? this.entry<T>(key)! : this.prime(key, load());
-    return { data: await hit.promise, at: hit.at };
+  /**
+   * Shares one result for ~60 s per key. A failed read is not kept, so the
+   * next request tries again. Returns when the data was fetched.
+   */
+  cached<T>(key: string, load: () => Promise<T>): Promise<Kept<T>> {
+    const hit = this.fresh<T>(key);
+    if (hit) return Promise.resolve(hit);
+    let running = this.inFlight.get(key) as Promise<Kept<T>> | undefined;
+    if (!running) {
+      running = load().then((data) => this.keep(key, data)).finally(() => this.inFlight.delete(key));
+      this.inFlight.set(key, running);
+    }
+    return running;
   }
 }

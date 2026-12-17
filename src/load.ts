@@ -1,6 +1,7 @@
-// Fetch everything one date needs from NKERP (through the cache) and compute
-// both Faiz houses. Every reply is checked for completeness: a reply that is
-// missing a city, a day or a list becomes an error, never an empty list.
+// Fetch everything a run of dates needs from NKERP (through the cache) and
+// compute both Faiz houses for each date. Every reply is checked for
+// completeness: a reply that is missing a city, a day or a list becomes an
+// error, never an empty list.
 
 import {
   type ArrivalRow, type ArrivalsResult, type CapacityTour, type City, type Dashboard, type Rules, type TransferRow,
@@ -44,15 +45,16 @@ function listBody(date: string, subVenueId: number | null, sortBy: string, withT
   };
 }
 
-// The dashboard call costs NKERP several seconds, so it is cached per day and
-// fetched a few days wider than needed: stepping to the previous or next day
-// then reuses it.
-const DASH_PAD_DAYS = 2;
-
 type DashDay = Record<City, CapacityTour[]>;
 
 function dashKey(day: string) {
   return `dash:${day}`;
+}
+
+function daysBetween(from: string, to: string): string[] {
+  const days: string[] = [];
+  for (let d = from; d <= to; d = addDays(d, 1)) days.push(d);
+  return days;
 }
 
 async function fetchDashboardRange(client: NkerpClient, from: string, to: string): Promise<Record<string, DashDay>> {
@@ -73,7 +75,7 @@ async function fetchDashboardRange(client: NkerpClient, from: string, to: string
     for (const day of sub.AccommodationStatusDetails) byDate.set(String(day.Date).slice(0, 10), day.CapacityTours ?? []);
     // NKERP returns every day of the range, with no tours on an empty day. A
     // day that is not there at all means the reply is incomplete.
-    for (let d = from; d <= to; d = addDays(d, 1)) {
+    for (const d of daysBetween(from, to)) {
       const tours = byDate.get(d);
       if (!tours) {
         throw new NkerpError(`NKERP's accommodation dashboard came back without ${d} for ${CITY[city].label}. Try Refresh in a minute.`);
@@ -84,26 +86,17 @@ async function fetchDashboardRange(client: NkerpClient, from: string, to: string
   return out;
 }
 
+/**
+ * The accommodation dashboard for `from`…`to`. The call costs NKERP several
+ * seconds however many days it covers, so the days that are not already kept
+ * are read in one call and then kept per day.
+ */
 export async function loadDashboard(client: NkerpClient, from: string, to: string) {
-  const days: string[] = [];
-  for (let d = from; d <= to; d = addDays(d, 1)) days.push(d);
-
-  const missing = days.filter((d) => !client.isFresh(dashKey(d)));
-  if (missing.length) {
-    const wideFrom = addDays(missing[0], -DASH_PAD_DAYS);
-    const wideTo = addDays(missing[missing.length - 1], DASH_PAD_DAYS);
-    const range = fetchDashboardRange(client, wideFrom, wideTo);
-    for (let d = wideFrom; d <= wideTo; d = addDays(d, 1)) {
-      const day = d;
-      client.prime(dashKey(day), range.then((dash) => dash[day]));
-    }
-  }
-
-  const parts = await Promise.all(days.map(async (d) => {
-    const e = client.entry<DashDay>(dashKey(d));
-    if (!e) throw new NkerpError('Could not read the accommodation dashboard.');
-    return { data: await e.promise, at: e.at };
-  }));
+  const days = daysBetween(from, to);
+  const kept = days.map((d) => client.fresh<DashDay>(dashKey(d)));
+  const missing = days.filter((_, i) => !kept[i]);
+  const read = missing.length ? await fetchDashboardRange(client, missing[0], missing[missing.length - 1]) : {};
+  const parts = days.map((d, i) => kept[i] ?? client.keep(dashKey(d), read[d]));
   const data: Record<City, Dashboard> = { karbala: {}, najaf: {} };
   days.forEach((d, i) => {
     for (const city of CITIES) data[city][d] = parts[i].data[city];
@@ -171,26 +164,47 @@ export function loadTransfers(client: NkerpClient, date: string) {
   });
 }
 
-export interface ArrivalsResponse {
+export interface DayArrivals {
   date: string;
   cities: Record<City, ArrivalsResult>;
+}
+
+export interface ArrivalsResponse extends DayArrivals {
   fetchedAt: string;
 }
 
-export async function arrivalsFor(
+export interface RangeResponse {
+  /** One entry per date, in order. */
+  days: DayArrivals[];
+  fetchedAt: string;
+}
+
+/**
+ * The most days one request may ask for. Four days are 20 reads of NKERP, or
+ * 44 calls when the session has lapsed and every read is sent twice, which
+ * stays inside Cloudflare's 50 calls per request.
+ */
+export const MAX_DAYS = 4;
+
+/** Both Faiz houses for `count` dates from `from`, on one read of NKERP. */
+export async function arrivalsForRange(
   client: NkerpClient,
-  date: string,
+  from: string,
+  count: number,
   rules: Record<City, Rules>,
-): Promise<ArrivalsResponse> {
+): Promise<RangeResponse> {
+  if (!Number.isInteger(count) || count < 1 || count > MAX_DAYS) throw new Error(`Bad number of days: ${count}`);
+  const dates = daysBetween(from, addDays(from, count - 1));
   // Tours new in the dashboard on D−1, D and D+1 can reach Faiz on D.
   // Diffing D−1 needs D−2; matching an arrival row looks one day back.
-  const dashDays = candidateDates(date);
-  const from = addDays(dashDays[0], -1);
-  const to = dashDays[dashDays.length - 1];
-  const arrivalDays = [from, ...dashDays];
+  const first = candidateDates(dates[0]);
+  const last = candidateDates(dates[dates.length - 1]);
+  const dashDays = daysBetween(first[0], last[last.length - 1]);
+  const dashFrom = addDays(dashDays[0], -1);
+  const arrivalDays = [dashFrom, ...dashDays];
 
   const [dash, arrs, trs] = await Promise.all([
-    loadDashboard(client, from, to),
+    loadDashboard(client, dashFrom, dashDays[dashDays.length - 1]),
     Promise.all(arrivalDays.map((d) => loadArrivals(client, d))),
     Promise.all(dashDays.map((d) => loadTransfers(client, d))),
   ]);
@@ -201,9 +215,21 @@ export async function arrivalsFor(
   dashDays.forEach((d, i) => (transfers[d] = trs[i].data));
 
   const fetchedAt = Math.min(dash.at, ...arrs.map((a) => a.at), ...trs.map((t) => t.at));
-  const cities = {} as Record<City, ArrivalsResult>;
-  for (const city of CITIES) {
-    cities[city] = computeArrivals({ date, city, dashboard: dash.data[city], arrivals, transfers, rules: rules[city] });
-  }
-  return { date, cities, fetchedAt: new Date(fetchedAt).toISOString() };
+  const days = dates.map((date) => {
+    const cities = {} as Record<City, ArrivalsResult>;
+    for (const city of CITIES) {
+      cities[city] = computeArrivals({ date, city, dashboard: dash.data[city], arrivals, transfers, rules: rules[city] });
+    }
+    return { date, cities };
+  });
+  return { days, fetchedAt: new Date(fetchedAt).toISOString() };
+}
+
+export async function arrivalsFor(
+  client: NkerpClient,
+  date: string,
+  rules: Record<City, Rules>,
+): Promise<ArrivalsResponse> {
+  const r = await arrivalsForRange(client, date, 1, rules);
+  return { ...r.days[0], fetchedAt: r.fetchedAt };
 }

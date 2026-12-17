@@ -6,6 +6,12 @@ Who is arriving to stay at Faiz on a chosen date, and when they will reach Faiz 
 - **No AI.** Every number comes straight from NKERP; the arrival windows are the travel-time settings applied to NKERP's times.
 - **No sign-in.** Anyone with the link can open the app. NKERP credentials live only in Worker secrets and never reach the browser.
 
+## Loading
+
+Opening the app reads NKERP once for **four days** — the chosen date and the three after it — so stepping between those days is instant. A date outside them loads its own run of four (stepping back from the earliest loaded day loads the four days ending there). **Refresh** reads the shown day's run again. A day shown again more than 15 minutes after it was read is refreshed quietly, with the list staying on screen.
+
+Only one read of NKERP runs at a time: NKERP answers one request at a time, and the accommodation dashboard takes about as long for seven days as for four.
+
 ## How it decides
 
 The same steps run for each house, on that city's part of NKERP.
@@ -43,9 +49,9 @@ Editable in the app under **Travel-time settings**, separately for each house (s
 ## Project
 
 ```
-src/index.ts       Worker: the page and /api/arrivals
-src/nkerp.ts       NKERP client: allowlist, cookies, 401 re-login, wrong-password stop, 60 s cache
-src/load.ts        Fetches the date window from NKERP for both cities, checks the replies are complete
+src/index.ts       Worker: the page and /api/arrivals (?date=…&days=1–4)
+src/nkerp.ts       NKERP client: allowlist, cookies, re-login when the session lapses, wrong-password stop, 60 s of kept reads
+src/load.ts        Fetches a run of dates from NKERP for both cities, checks the replies are complete
 src/arrivals.ts    Dashboard diff, matching, time rules, grouping, cross-check (pure, unit-tested)
 src/names.ts       Short group names (FH KUWAIT, Rainbow, …)
 public/            The page (HTML, CSS, JS, PNG export), bundled into the Worker at build
@@ -81,5 +87,7 @@ npx wrangler secret put NKERP_PASSWORD   # type the NKERP password when asked
 ```
 
 The app is then at `https://faiz-arrivals.<your-subdomain>.workers.dev`.
+
+NKERP drops a session that has been idle and then answers "Access Denied"; the Worker logs in again once and repeats the read. The login and finished reads are shared between requests, but a read that is still running never is: Cloudflare cancels it when the request that started it ends.
 
 If NKERP rejects the login (wrong password), the app shows NKERP's message and **does not try again**, so the account is not locked out. Fix it with `npx wrangler secret put NKERP_PASSWORD`.

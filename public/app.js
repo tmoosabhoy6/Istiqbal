@@ -136,55 +136,93 @@ const state = {
   date: iraqToday(),
   city: savedCity(),
   rules: Object.fromEntries(CITIES.map((c) => [c.id, loadRules(c)])),
-  data: null,
+  /** Loaded days by date: { date, cities, fetchedAt, from } — `from` is the first day of the run it came in. */
+  days: new Map(),
+  today: null,
   error: null,
   loading: false,
+  /** First day of a run to load again even though it is already here (Refresh, new settings, old data). */
+  reload: null,
   open: new Set(),
-  request: 0,
 };
 
 // ---- Loading ---------------------------------------------------------------
 
-async function load() {
-  const id = ++state.request;
-  state.loading = true;
-  state.error = null;
-  renderControls();
-  if (!state.data || state.data.date !== state.date) {
-    state.data = null;
-    renderSheet();
+// NKERP is read for a run of days at once, so stepping between them needs no
+// new load. The slow part of a read takes about as long for four days as for one.
+const RUN_DAYS = 4;
+// A day shown again after this long is quietly loaded again.
+const STALE_MS = 15 * 60000;
+
+/** Which run of days to load next, or null when the chosen date is here and nothing is to be reloaded. */
+function nextRun() {
+  if (state.reload) return state.reload;
+  if (state.days.has(state.date)) return null;
+  // Stepping back from the earliest loaded day loads the days before it;
+  // anything else loads the days from the chosen date on.
+  const earliest = [...state.days.keys()].sort()[0];
+  return earliest && state.date === addDays(earliest, -1) ? addDays(state.date, 1 - RUN_DAYS) : state.date;
+}
+
+async function fetchRun(from) {
+  const q = new URLSearchParams({ date: from, days: String(RUN_DAYS) });
+  for (const c of CITIES) {
+    if (!isDefaultRules(c, state.rules[c.id])) q.set(c.param, rulesParam(c, state.rules[c.id]));
   }
+  const res = await fetch(`/api/arrivals?${q}`, { headers: { Accept: 'application/json' }, cache: 'no-store' });
+  const body = await res.json().catch(() => null);
+  if (!res.ok || !body || body.error) {
+    throw Object.assign(new Error(body?.error || `The server answered ${res.status}.`), { kind: body?.kind });
+  }
+  const complete = Array.isArray(body.days) && body.days.length === RUN_DAYS
+    && body.days.every((d, i) => d.date === addDays(from, i) && CITIES.every((c) => Array.isArray(d.cities?.[c.id]?.direct)));
+  if (!complete) throw new Error('The server sent an incomplete answer. Press Refresh.');
+  return body;
+}
+
+/** Load until the chosen date is here. Only one read of NKERP runs at a time. */
+async function load() {
+  if (state.loading) return;
+  state.loading = true;
   try {
-    const q = new URLSearchParams({ date: state.date });
-    for (const c of CITIES) {
-      if (!isDefaultRules(c, state.rules[c.id])) q.set(c.param, rulesParam(c, state.rules[c.id]));
-    }
-    const res = await fetch(`/api/arrivals?${q}`, { headers: { Accept: 'application/json' }, cache: 'no-store' });
-    const body = await res.json().catch(() => null);
-    if (id !== state.request) return;
-    if (!res.ok || !body || body.error) {
-      throw Object.assign(new Error(body?.error || `The server answered ${res.status}.`), { kind: body?.kind });
-    }
-    if (body.date !== state.date) return;
-    if (CITIES.some((c) => !Array.isArray(body.cities?.[c.id]?.direct))) {
-      throw new Error('The server sent an incomplete answer. Press Refresh.');
-    }
-    state.data = body;
-  } catch (err) {
-    if (id !== state.request) return;
-    state.error = {
-      message: err?.message && !/Failed to fetch|NetworkError|Load failed/i.test(err.message)
-        ? err.message
-        : 'No connection. Check the internet and press Refresh.',
-      kind: err?.kind,
-    };
-  } finally {
-    if (id === state.request) {
-      state.loading = false;
+    for (let from = nextRun(); from; from = nextRun()) {
+      state.error = null;
+      state.reload = null;
       renderControls();
       renderSheet();
+      const rules = JSON.stringify(state.rules);
+      try {
+        const body = await fetchRun(from);
+        // Times worked out with settings that have since changed are not kept.
+        if (rules !== JSON.stringify(state.rules)) continue;
+        state.today = body.today;
+        for (const d of body.days) state.days.set(d.date, { ...d, fetchedAt: body.fetchedAt, from });
+      } catch (err) {
+        state.error = {
+          message: err?.message && !/Failed to fetch|NetworkError|Load failed/i.test(err.message)
+            ? err.message
+            : 'No connection. Check the internet and press Refresh.',
+          kind: err?.kind,
+        };
+        break;
+      }
     }
+  } finally {
+    state.loading = false;
+    renderControls();
+    renderSheet();
   }
+}
+
+/** Load the chosen date's run of days again, keeping what is shown until the new answer is in. */
+function refresh() {
+  state.reload = state.days.get(state.date)?.from || state.date;
+  load();
+}
+
+function refreshIfOld() {
+  const day = state.days.get(state.date);
+  if (day && !state.loading && Date.now() - Date.parse(day.fetchedAt) > STALE_MS) refresh();
 }
 
 function syncUrl() {
@@ -200,8 +238,12 @@ function setDate(date) {
   if (!isIsoDate(date) || date === state.date) return;
   state.date = date;
   state.open.clear();
+  state.error = null;
   syncUrl();
+  renderControls();
+  renderSheet();
   load();
+  refreshIfOld();
 }
 
 // Both houses come in one answer, so switching needs no new load.
@@ -218,9 +260,9 @@ function setCity(city) {
 
 /** The loaded list for the chosen date and house, or null. */
 function current() {
-  const d = state.data;
-  if (!d || d.date !== state.date) return null;
-  return { ...d.cities[state.city], today: d.today, fetchedAt: d.fetchedAt };
+  const d = state.days.get(state.date);
+  if (!d) return null;
+  return { ...d.cities[state.city], today: state.today, fetchedAt: d.fetchedAt };
 }
 
 // ---- Rendering -------------------------------------------------------------
@@ -232,11 +274,11 @@ function renderControls() {
   $('refresh').disabled = state.loading;
   const f = $('fetched');
   f.classList.toggle('is-error', !!state.error);
-  if (state.loading) f.textContent = state.data ? 'Refreshing from NKERP…' : 'Loading from NKERP… the accommodation dashboard can take 10–20 seconds';
+  const loaded = state.days.get(state.date);
+  if (state.loading) f.textContent = loaded ? 'Refreshing from NKERP…' : `Loading ${RUN_DAYS} days from NKERP… this can take 10–20 seconds`;
   else if (state.error) f.textContent = 'Could not load from NKERP';
-  else if (state.data) f.textContent = fetchedLabel(state.data.fetchedAt);
+  else if (loaded) f.textContent = fetchedLabel(loaded.fetchedAt);
 
-  const loaded = state.data && state.data.date === state.date ? state.data : null;
   for (const c of CITIES) {
     const btn = document.querySelector(`.city[data-city="${c.id}"]`);
     const total = loaded ? loaded.cities[c.id].total : null;
@@ -314,13 +356,13 @@ function skeletonRows() {
 }
 
 function renderSheet() {
-  const today = state.data?.today || iraqToday();
+  const today = state.today || iraqToday();
   const city = cityOf(state.city);
   $('sheet-title').textContent = `Arrivals at Faiz ${city.label}`;
   $('day-label').textContent = dayLabel(state.date, today);
   const rows = $('rows');
   const sheet = $('sheet');
-  sheet.setAttribute('aria-busy', String(state.loading && !state.data));
+  sheet.setAttribute('aria-busy', String(state.loading && !state.days.has(state.date)));
 
   const d = current();
   if (state.error && !d) {
@@ -328,7 +370,7 @@ function renderSheet() {
       h('p', {}, state.error.message),
       state.error.kind === 'login-rejected'
         ? h('small', {}, 'Nothing will be retried until the password secret is fixed.')
-        : h('button', { class: 'secondary', type: 'button', onclick: load }, 'Try again')));
+        : h('button', { class: 'secondary', type: 'button', onclick: refresh }, 'Try again')));
     $('total').textContent = '–';
   } else if (!d) {
     rows.replaceChildren(...skeletonRows());
@@ -630,6 +672,16 @@ function updateShown() {
   $('saved').textContent = '';
 }
 
+/**
+ * The times are worked out with the travel-time settings, so the loaded days
+ * are out of date: the chosen date's run is loaded again and the rest dropped.
+ */
+function rulesChanged() {
+  const from = state.days.get(state.date)?.from;
+  for (const [date, d] of state.days) if (d.from !== from) state.days.delete(date);
+  refresh();
+}
+
 function saveSettings(e) {
   e.preventDefault();
   const rules = readForm();
@@ -642,7 +694,7 @@ function saveSettings(e) {
   if (isDefaultRules(city, rules)) localStorage.removeItem(city.settingsKey);
   else localStorage.setItem(city.settingsKey, JSON.stringify(rules));
   $('saved').textContent = 'Saved. Times updated.';
-  load();
+  rulesChanged();
 }
 
 function resetSettings() {
@@ -651,7 +703,7 @@ function resetSettings() {
   localStorage.removeItem(city.settingsKey);
   renderSettings();
   $('saved').textContent = 'Back to the default times.';
-  load();
+  rulesChanged();
 }
 
 // ---- Start -----------------------------------------------------------------
@@ -666,7 +718,11 @@ function start() {
   $('next').addEventListener('click', () => setDate(addDays(state.date, 1)));
   $('today').addEventListener('click', () => setDate(iraqToday()));
   $('date').addEventListener('change', (e) => setDate(e.target.value));
-  $('refresh').addEventListener('click', load);
+  $('refresh').addEventListener('click', refresh);
+  // Coming back to a page left open: bring the shown day up to date.
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') refreshIfOld();
+  });
   for (const btn of document.querySelectorAll('.city')) btn.addEventListener('click', () => setCity(btn.dataset.city));
   $('download').addEventListener('click', downloadImage);
   $('share').addEventListener('click', shareImage);

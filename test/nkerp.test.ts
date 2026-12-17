@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { NkerpClient, NkerpError, NkerpLoginRejected, isAllowed } from '../src/nkerp';
+import { NkerpClient, NkerpError, NkerpLoginRejected, NkerpSession, isAllowed } from '../src/nkerp';
 
 type Call = { method: string; url: string; headers: Record<string, string>; body: unknown };
 
@@ -92,6 +92,74 @@ describe('session', () => {
     expect(calls.filter((x) => x.url.endsWith('Login'))).toHaveLength(2);
   });
 
+  // What NKERP answers once an idle session has lapsed (seen live, 17 Dec 2026).
+  const DENIED = { IsError: true, ReturnMessage: ['Access Denied! You do not have a sufficient permision. Please contact to administrator.'] };
+
+  it('logs in again once when NKERP answers Access Denied, whatever the HTTP status', async () => {
+    for (const status of [200, 403]) {
+      const { calls, fetchImpl } = fakeNkerp({ read: (n) => (n === 1 ? json(DENIED, status) : json({ ReturnStatus: true })) });
+      const c = new NkerpClient(creds, fetchImpl);
+      await c.read('POST', 'api/vehicle/getArrivals', {});
+      expect(calls.filter((x) => x.url.endsWith('Login'))).toHaveLength(2);
+      expect(calls.filter((x) => x.url.endsWith('getArrivals'))).toHaveLength(2);
+    }
+  });
+
+  it('shows Access Denied if a fresh login does not help', async () => {
+    const { calls, fetchImpl } = fakeNkerp({ read: () => json(DENIED) });
+    const c = new NkerpClient(creds, fetchImpl);
+    await expect(c.read('POST', 'api/vehicle/getArrivals', {})).rejects.toThrow('Access Denied');
+    expect(calls.filter((x) => x.url.endsWith('Login'))).toHaveLength(2);
+  });
+
+  it('logs in again only once when a lapsed session fails many reads at the same time', async () => {
+    let session = 0;
+    const { calls, fetchImpl } = fakeNkerp({ login: () => json(OK_LOGIN, 200, [`ASP.NET_SessionId=s${++session}; path=/`]) });
+    const lapsing = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const cookie = new Headers(init?.headers).get('cookie') ?? '';
+      const isRead = String(input).endsWith('getArrivals');
+      // Only the first session has lapsed.
+      if (isRead && cookie.includes('ASP.NET_SessionId=s1')) {
+        calls.push({ method: 'POST', url: String(input), headers: {}, body: undefined });
+        return json(DENIED);
+      }
+      return fetchImpl(input, init);
+    }) as typeof fetch;
+    const store = new NkerpSession();
+    await new NkerpClient(creds, fetchImpl, undefined, store).read('POST', 'api/vehicle/getArrivals', {});
+    const c = new NkerpClient(creds, lapsing, undefined, store);
+    await Promise.all([1, 2, 3, 4, 5].map(() => c.read('POST', 'api/vehicle/getArrivals', {})));
+    expect(calls.filter((x) => x.url.endsWith('Login'))).toHaveLength(2);
+  });
+
+  it('keeps the old cookies out of the new login', async () => {
+    let session = 0;
+    const { calls, fetchImpl } = fakeNkerp({
+      login: () => json(OK_LOGIN, 200, [`ASP.NET_SessionId=s${++session}; path=/`]),
+      read: (n) => (n === 1 ? json(DENIED) : json({ ReturnStatus: true })),
+    });
+    await new NkerpClient(creds, fetchImpl).read('POST', 'api/vehicle/getArrivals', {});
+    const logins = calls.filter((x) => x.url.endsWith('Login'));
+    expect(logins.map((x) => x.headers.cookie)).toEqual([undefined, undefined]);
+    expect(calls[calls.length - 1].headers.cookie).toBe('ASP.NET_SessionId=s2; Section=1; GroupId=74; UserId=9001');
+  });
+
+  it('shares the login between requests, but never a read that is still running', async () => {
+    const { calls, fetchImpl } = fakeNkerp({});
+    const store = new NkerpSession();
+    // The first request's read never finishes, as when Cloudflare ends the request that started it.
+    const hanging = ((input: RequestInfo | URL, init?: RequestInit) =>
+      String(input).endsWith('getArrivals') ? new Promise<Response>(() => {}) : fetchImpl(input, init)) as typeof fetch;
+    const first = new NkerpClient(creds, hanging, undefined, store);
+    void first.cached('arr:2026-12-17', () => first.read('POST', 'api/vehicle/getArrivals', {}));
+    await new Promise((r) => setTimeout(r, 10));
+
+    const second = new NkerpClient(creds, fetchImpl, undefined, store);
+    const r = await second.cached('arr:2026-12-17', () => second.read('POST', 'api/vehicle/getArrivals', {}));
+    expect(r.data).toEqual({ ReturnStatus: true, arrivalRequest: [] });
+    expect(calls.filter((x) => x.url.endsWith('Login'))).toHaveLength(1);
+  });
+
   it('stops on a wrong password and never tries the login again', async () => {
     const { calls, fetchImpl } = fakeNkerp({
       login: () => json({ ReturnStatus: false, IsAuthenicated: false, ReturnMessage: ['Invalid Login Id or Password.'] }),
@@ -130,6 +198,14 @@ describe('cache', () => {
     expect((await c.cached('k', load)).data).toBe(1);
     now += 31_000;
     expect((await c.cached('k', load)).data).toBe(2);
+  });
+
+  it('runs a read once when it is asked for twice at the same time', async () => {
+    let loads = 0;
+    const c = new NkerpClient(creds, fakeNkerp({}).fetchImpl);
+    const load = async () => ++loads;
+    const [a, b] = await Promise.all([c.cached('k', load), c.cached('k', load)]);
+    expect([a.data, b.data, loads]).toEqual([1, 1, 1]);
   });
 
   it('does not keep a failed read', async () => {
